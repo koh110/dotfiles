@@ -945,8 +945,15 @@ function commandDiagnostic(command, args, result) {
   return fields.join('; ')
 }
 
-function appendRestoreDiagnostic(detail, command, args, result) {
-  return `${detail}; restore=${result.ok ? 'ok' : 'failed'}; ${commandDiagnostic(command, args, result)}`
+function appendRestoreDiagnostic(
+  detail: string,
+  command: string,
+  args: string[],
+  result: { ok: boolean; stderr: string },
+) {
+  const fields = [`command=${commandText(command, args)}`, `restore=${result.ok ? 'ok' : 'failed'}`]
+  if (result.stderr.trim()) fields.push(`restore_detail=${result.stderr.trim()}`)
+  return `${detail}; ${fields.join('; ')}`
 }
 
 type WorktreeRecord = {

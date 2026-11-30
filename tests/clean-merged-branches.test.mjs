@@ -3149,6 +3149,83 @@ exit 1
   }
 })
 
+test('reports ignored-file cleanup failure after restoring the worktree', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-clean-failure-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    await writeFile(path.join(worktree, '.gitignore'), 'build/\n')
+    git(worktree, ['add', '.gitignore'])
+    git(worktree, ['commit', '-qm', 'ignore build output'])
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
+    git(worktree, ['push', '-q', 'origin', 'HEAD:refs/pull/42/head'])
+    const ignoredPath = path.join(worktree, 'build', 'output.bin')
+    await mkdir(path.dirname(ignoredPath), { recursive: true })
+    await writeFile(ignoredPath, 'local build output\n')
+
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    const tools = await installProcessInjectionTools(fixtureRoot, worktree, 'no-injection')
+    await writeLoggingGh(
+      fakeBin,
+      path.join(fixtureRoot, 'gh.log'),
+      [
+        {
+          number: 42,
+          url: 'https://github.com/owner/repo/pull/42',
+          state: 'CLOSED',
+          mergedAt: null,
+          headRefName: 'feature',
+          headRefOid: head,
+          baseRefName: 'main',
+          headRepository: { nameWithOwner: 'owner/repo' },
+          mergeCommit: null,
+        },
+      ],
+    )
+    const fakeGit = path.join(fakeBin, 'git')
+    const cleanLog = path.join(fixtureRoot, 'clean.log')
+    await writeFile(
+      fakeGit,
+      `#!/bin/sh
+if [ "$1" = "-C" ] && [ "$3" = "clean" ] && [ "$4" = "-ffdX" ]; then
+  printf '%s\\n' "$*" >> "$CLEANUP_TEST_CLEAN_LOG"
+  printf '%s\\n' 'simulated git clean failure' >&2
+  exit 42
+fi
+exec "$CLEANUP_TEST_REAL_GIT" "$@"
+`,
+    )
+    await chmod(fakeGit, 0o755)
+    tools.options.env.CLEANUP_TEST_CLEAN_LOG = cleanLog
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], tools.options)
+
+    assert.match(await readFile(cleanLog, 'utf8'), /clean -ffdX/)
+    assert.equal(
+      result.status,
+      1,
+      result.stderr || result.stdout || result.error || 'process did not start',
+    )
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.errors, 1)
+    const candidate = summary.results.find((item) => {
+      return item.reason === 'ignored-files-clean-failed'
+    })
+    assert.ok(candidate, JSON.stringify(summary.results, null, 2))
+    assert.match(candidate.detail, /simulated git clean failure/)
+    assert.match(candidate.detail, /restore=ok/)
+    assert.doesNotMatch(result.stderr, /Cannot read properties of undefined.*trim/)
+    assert.equal(existsSync(worktree), true)
+    assert.equal(existsSync(ignoredPath), true)
+    assert.match(
+      git(repo, ['worktree', 'list', '--porcelain']).stdout,
+      new RegExp(worktree.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')),
+    )
+    assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/feature']).stdout.trim(), head)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
 test('removes ignored files from a disposable merged worktree', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-ignored-'))
   try {
