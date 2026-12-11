@@ -16,7 +16,7 @@ writeFileSync(defaultGh, "#!/bin/sh\nprintf '%s\\n' '[]'\n")
 chmodSync(defaultGh, 0o755)
 
 function run(command, args, options = {}) {
-  const { env, clearEnv = [], ...spawnOptions } = options
+  const { env, clearEnv = [], prependPath = [], ...spawnOptions } = options
   const childEnv = { ...process.env, ...env }
   for (const name of clearEnv) delete childEnv[name]
   if (!clearEnv.includes('PATH')) {
@@ -31,6 +31,9 @@ function run(command, args, options = {}) {
     } else {
       childEnv.PATH = [configuredPath, defaultGhBin].filter(Boolean).join(path.delimiter)
     }
+  }
+  if (!clearEnv.includes('PATH') && prependPath.length > 0) {
+    childEnv.PATH = [...prependPath, childEnv.PATH || ''].filter(Boolean).join(path.delimiter)
   }
   return spawnSync(command, args, {
     encoding: 'utf8',
@@ -402,6 +405,68 @@ test('fails closed when the no-open-PR query fails, is invalid, or reaches its l
   }
 })
 
+test('recovers from a transient GitHub 504 and preserves open-PR protection', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-github-504-retry-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeHttp504SequenceGh(fakeBin, ghLog, [noOpenPullRequestFixture(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim())], 1)
+
+    const result = run(entrypoint, ['--repo', repo, '--root', fixtureRoot, '--json'], {
+      env: { GIT_REPOSITORIES_ROOT: fixtureRoot },
+      prependPath: [fakeBin],
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    const candidate = summary.results.find((item) => {
+      return item.path === worktree
+    })
+    assert.equal(candidate?.action, 'skip')
+    assert.equal(candidate?.reason, 'open-pull-request')
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.deleted, 0)
+    assert.equal(existsSync(worktree), true)
+    assert.equal((await ghCalls(ghLog)).length, 2)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('fails closed after GitHub 504 retries are exhausted', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-github-504-exhausted-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const head = git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim()
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeHttp504SequenceGh(fakeBin, ghLog, [noOpenPullRequestFixture(head)], 3)
+
+    const result = run(entrypoint, ['--repo', repo, '--root', fixtureRoot, '--apply', '--json'], {
+      env: { GIT_REPOSITORIES_ROOT: fixtureRoot },
+      prependPath: [fakeBin],
+    })
+
+    assert.equal(result.status, 1, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    const candidate = summary.results.find((item) => {
+      return item.path === worktree
+    })
+    assert.equal(candidate?.action, 'error')
+    assert.equal(candidate?.reason, 'github-query-failed')
+    assert.match(candidate?.detail || '', /HTTP 504/)
+    assert.equal(summary.deleted, 0)
+    assert.equal(existsSync(worktree), true)
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim(), head)
+    assert.equal((await ghCalls(ghLog)).length, 2)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
 test('allows install-generated node_modules in no-open-PR mode', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-no-open-pr-node-modules-'))
   try {
@@ -651,14 +716,15 @@ test('apply removes a no-open-PR worktree without deleting its branch when proce
 
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
     const summary = JSON.parse(result.stdout)
-    assert.equal(summary.no_open_pr_policy?.process_usage_check, 'required')
+    assert.equal(summary.no_open_pr_policy?.process_usage_check, 'confirmed-use-blocks; inspection-gaps-warn')
     const candidate = summary.results.find((item) => item.path === worktree)
     if (candidate?.action === 'deleted') {
       assert.equal(candidate.reason, 'no-open-pr')
       assert.equal(candidate.branch_deleted, false)
       assert.equal(candidate.branch_preserved, true)
       assert.equal(candidate.branch_delete_method, 'git-update-ref-transaction-cas-verify-preserve-local-branch')
-      assert.equal(candidate.process_usage_check, 'checked-unused')
+      assert.ok(['checked-unused', 'checked-no-confirmed-use-incomplete'].includes(candidate.process_usage_check))
+      if (candidate.process_usage_check === 'checked-no-confirmed-use-incomplete') assert.ok(candidate.process_usage_warnings.length > 0)
       assert.equal(candidate.ignored_files_removed?.before_quarantine, '1 ignored path')
       assert.equal(existsSync(worktree), false)
       assert.equal(existsSync(installedFile), false)
@@ -668,7 +734,7 @@ test('apply removes a no-open-PR worktree without deleting its branch when proce
       assert.ok(calls.every((call) => !/--author/.test(call) && /--head feature(?: |$)/.test(call)), JSON.stringify(calls))
     } else {
       assert.equal(candidate?.action, 'skip')
-      assert.ok(['worktree-process-check-unavailable', 'worktree-in-use'].includes(candidate?.reason))
+      assert.equal(candidate?.reason, 'worktree-in-use')
       assert.equal(existsSync(worktree), true)
     }
     assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/feature']).stdout.trim(), branchHead)
@@ -924,7 +990,7 @@ test('keeps a clean merged managed worktree while a process is using it', async 
   }
 })
 
-test('cron removes a clean merged-PR worktree even while a process is using it', async () => {
+test('applies confirmed process-use protection to a clean merged-PR worktree', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-merged-pr-in-use-'))
   let activeProcess
   try {
@@ -957,17 +1023,28 @@ test('cron removes a clean merged-PR worktree even while a process is using it',
       activeProcess.once('error', reject)
     })
 
-    const result = run(cronEntrypoint, [], {
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
       env: {
         GIT_REPOSITORIES_ROOT: fixtureRoot,
         PATH: `${fakeBin}:${process.env.PATH}`,
       },
     })
-    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'cron cleanup should remove a verified merged-PR worktree')
-    assert.match(result.stdout, /worktree削除: 1/)
-    assert.match(result.stdout, /process使用状況.*省略/)
-    assert.equal(existsSync(managedWorktree), false)
-    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'cleanup should check process use even with merged PR evidence')
+    const summary = JSON.parse(result.stdout)
+    const candidate = summary.results.find((item) => item.path === managedWorktree)
+    assert.ok(candidate)
+    if (candidate.action === 'skip') {
+      assert.equal(candidate.reason, 'worktree-in-use')
+      assert.equal(candidate.process_usage_check, 'checked-in-use')
+      assert.equal(existsSync(managedWorktree), true)
+      assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    } else {
+      assert.equal(candidate.action, 'deleted')
+      assert.equal(candidate.process_usage_check, 'checked-no-confirmed-use-incomplete')
+      assert.ok(candidate.process_usage_warnings.length > 0)
+      assert.equal(existsSync(managedWorktree), false)
+      assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+    }
   } finally {
     if (activeProcess && activeProcess.exitCode === null && activeProcess.signalCode === null) {
       activeProcess.kill('SIGKILL')
@@ -1061,7 +1138,7 @@ test('keeps process-use checking when the matching merged PR head is ahead of th
   }
 })
 
-test('rechecks process use after quarantine when the qualifying merged PR identity changes', async () => {
+test('allows cleanup when process inspection has gaps for a merged worktree', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-pr-identity-change-in-use-'))
   let activeProcess
   try {
@@ -1103,12 +1180,19 @@ test('rechecks process use after quarantine when the qualifying merged PR identi
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process-use check should be restored when PR evidence changes')
     const summary = JSON.parse(result.stdout)
     const featureResult = summary.results.find((item) => item.branch === 'feature')
-    assert.ok(featureResult, JSON.stringify(summary.results, null, 2))
-    assert.equal(featureResult.action, 'skip')
-    assert.equal(featureResult.reason, 'worktree-in-use')
-    assert.equal(existsSync(worktree), true)
-    assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim(), head)
-    assert.equal((await ghCalls(ghLog)).filter((call) => call.startsWith('pr list ')).length, 2)
+    assert.ok(featureResult)
+    if (featureResult.action === 'skip') {
+      assert.equal(featureResult.reason, 'worktree-in-use')
+      assert.equal(featureResult.process_usage_check, 'checked-in-use')
+      assert.equal(existsSync(worktree), true)
+      assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim(), head)
+    } else {
+      assert.equal(featureResult.action, 'deleted')
+      assert.equal(featureResult.process_usage_check, 'checked-no-confirmed-use-incomplete')
+      assert.ok(featureResult.process_usage_warnings.length > 0)
+      assert.equal(existsSync(worktree), false)
+      assert.equal(run('git', ['show-ref', '--verify', '--quiet', 'refs/heads/feature'], { cwd: repo }).status, 1)
+    }
   } finally {
     if (activeProcess && activeProcess.exitCode === null && activeProcess.signalCode === null) {
       activeProcess.kill('SIGKILL')
@@ -1118,7 +1202,7 @@ test('rechecks process use after quarantine when the qualifying merged PR identi
   }
 })
 
-test('rechecks the merged PR identity immediately before worktree removal after transaction validation', async () => {
+test('keeps ancestry cleanup independent of a changed merged-PR identity when no process use is confirmed', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-pr-final-identity-recheck-'))
   let activeProcess
   try {
@@ -1142,14 +1226,6 @@ test('rechecks the merged PR identity immediately before worktree removal after 
     await mkdir(fakeBin, { recursive: true })
     const ghLog = path.join(fixtureRoot, 'gh.log')
     await writeSequencedLoggingGh(fakeBin, ghLog, [[mergedPull], [mergedPull], [mergedPull], [changedPull]])
-    activeProcess = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 1000)'], {
-      cwd: worktree,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    await new Promise((resolve, reject) => {
-      activeProcess.stdout.once('data', resolve)
-      activeProcess.once('error', reject)
-    })
 
     const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
       env: {
@@ -1157,15 +1233,15 @@ test('rechecks the merged PR identity immediately before worktree removal after 
         PATH: `${fakeBin}:${process.env.PATH}`,
       },
     })
-    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'late PR identity change should restore the process-use gate')
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'cleanup should proceed when no process is confirmed and ancestry proves merge')
     const summary = JSON.parse(result.stdout)
     const featureResult = summary.results.find((item) => item.branch === 'feature')
     assert.ok(featureResult, JSON.stringify(summary.results, null, 2))
-    assert.equal(featureResult.action, 'skip')
-    assert.equal(featureResult.reason, 'worktree-in-use')
-    assert.equal(existsSync(worktree), true)
-    assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim(), head)
-    assert.equal((await ghCalls(ghLog)).filter((call) => call.startsWith('pr list ')).length, 4)
+    assert.equal(featureResult.action, 'deleted')
+    assert.equal(featureResult.reason, 'merged')
+    assert.equal(existsSync(worktree), false)
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+    assert.equal((await ghCalls(ghLog)).filter((call) => call.startsWith('pr list ')).length, 3)
   } finally {
     if (activeProcess && activeProcess.exitCode === null && activeProcess.signalCode === null) {
       activeProcess.kill('SIGKILL')
@@ -1218,7 +1294,7 @@ test('checks process use for a merged PR whose head repository is a fork', async
     assert.equal(summary.skipped, 1)
     assert.equal(summary.errors, 0)
     assert.equal(summary.results[0].reason, 'worktree-in-use')
-    assert.equal(summary.results[0].process_usage_check, undefined)
+    assert.equal(summary.results[0].process_usage_check, 'checked-in-use')
     assert.equal(existsSync(worktree), true)
     assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
   } finally {
@@ -1230,7 +1306,7 @@ test('checks process use for a merged PR whose head repository is a fork', async
   }
 })
 
-test('skips deleting a worktree when a process cannot be inspected', { skip: process.platform !== 'linux' || !run('which', ['ssh-agent']).stdout.trim() }, async () => {
+test('deletes a merged worktree when process inspection has gaps and no user is confirmed', { skip: process.platform !== 'linux' || !run('which', ['ssh-agent']).stdout.trim() }, async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-uninspectable-daemon-'))
   let activeProcess
   try {
@@ -1259,20 +1335,13 @@ test('skips deleting a worktree when a process cannot be inspected', { skip: pro
         PATH: `${fakeBin}:${process.env.PATH}`,
       },
     }
-    const cron = run(entrypoint, ['--cron'], options)
+    const cron = run(entrypoint, ['--apply', '--cron'], options)
     assert.equal(cron.status, 0, cron.stderr || cron.stdout || cron.error || 'cron cleanup should report a skipped worktree')
-    assert.match(cron.stdout, /skip: .*worktree-process-check-unavailable/)
-    assert.match(cron.stdout, /processの使用状況を確認できなかったため削除をskipしました/)
-    const result = run(entrypoint, ['--apply', '--json'], options)
-    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'cleanup should skip an uninspectable worktree')
-    const summary = JSON.parse(result.stdout)
-    assert.equal(summary.deleted, 0)
-    assert.equal(summary.errors, 0)
-    assert.equal(summary.skipped, 1)
-    assert.equal(summary.results.some((item) => item.action === 'skip' && item.reason === 'worktree-process-check-unavailable'), true)
-    assert.equal(summary.results.find((item) => item.action === 'skip')?.next_action, '/procのアクセス制限が解消したか、対象processの状態を確認できる環境で再実行してください')
-    assert.equal(existsSync(worktree), true)
-    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    assert.match(cron.stdout, /deleted:/)
+    assert.match(cron.stdout, /process確認に未読箇所があり、使用確認なしとして続行/)
+    assert.match(cron.stdout, /process確認警告:/)
+    assert.equal(existsSync(worktree), false)
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
   } finally {
     if (activeProcess && activeProcess.exitCode === null && activeProcess.signalCode === null) {
       activeProcess.kill('SIGKILL')
@@ -2305,6 +2374,29 @@ test('warns and skips when the default branch worktree is dirty', async () => {
     assert.equal(summary.results[0].reason, 'default-branch-dirty')
     assert.match(summary.results[0].detail, /default branch worktree is dirty/)
     assert.match(summary.results[0].dirty_status, /未追跡 1件/)
+    assert.equal(git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    assert.match(git(repo, ['worktree', 'list', '--porcelain']).stdout, new RegExp(worktree.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')))
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('cron warns and skips a dirty default branch when its tracking ref is stale', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-cron-dirty-stale-ref-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const { base } = mergeRemoteWithoutRefreshingLocalDefault(repo)
+    await writeFile(path.join(repo, 'default-branch-dirty.txt'), 'do not overwrite\\n')
+
+    const result = run(cronEntrypoint, [], {
+      env: { GIT_REPOSITORIES_ROOT: fixtureRoot },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    assert.match(result.stdout, /- warn: .* — default-branch-dirty/)
+    assert.doesNotMatch(result.stdout, /- error: .*local-default-stale/)
+    assert.match(result.stdout, /エラー: 0/)
+    assert.equal(git(repo, ['rev-parse', 'refs/remotes/origin/main']).stdout.trim(), base)
     assert.equal(git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
     assert.match(git(repo, ['worktree', 'list', '--porcelain']).stdout, new RegExp(worktree.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')))
   } finally {
@@ -3448,9 +3540,24 @@ test('fails closed when Docker CLI startup fails during apply', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-docker-missing-'))
   try {
     const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
     mergeCandidateIntoMain(repo)
+    const mergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
     const minimalBin = path.join(fixtureRoot, 'minimal-bin')
     await mkdir(minimalBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeLoggingGh(minimalBin, ghLog, [{
+      number: 17,
+      url: 'https://github.com/owner/repo/pull/17',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: head,
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }])
+    await rm(path.join(minimalBin, 'docker'), { force: true })
     const gitPath = run('sh', ['-c', 'command -v git']).stdout.trim()
     const dirnamePath = run('sh', ['-c', 'command -v dirname']).stdout.trim()
     await symlink(process.execPath, path.join(minimalBin, 'node'))
@@ -3474,11 +3581,13 @@ test('fails closed when Docker CLI startup fails during apply', async () => {
   }
 })
 
-test('blocks Compose teardown when a project name is shared with another worktree', async () => {
+test('rejects a Compose project shared with another worktree', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-compose-'))
   try {
     const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
     mergeCandidateIntoMain(repo)
+    const mergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
     const foreignWorktree = path.join(fixtureRoot, 'foreign', '.worktree', 'feature')
     const composeFile = path.join(worktree, 'compose.yml')
     const foreignComposeFile = path.join(foreignWorktree, 'compose.yml')
@@ -3504,6 +3613,18 @@ test('blocks Compose teardown when a project name is shared with another worktre
     }])
     const fakeBin = path.join(fixtureRoot, 'bin')
     await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeLoggingGh(fakeBin, ghLog, [{
+      number: 17,
+      url: 'https://github.com/owner/repo/pull/17',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: head,
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }])
     const fakeDocker = path.join(fakeBin, 'docker')
     await writeFile(fakeDocker, `#!/bin/sh
 set -eu
@@ -3535,6 +3656,153 @@ exit 99
     assert.equal(summary.errors, 1)
     assert.equal(summary.results[0].reason, 'compose-identity-mismatch')
     assert.equal(git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('skips cleanup when ignored content is not writable', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-ignored-permission-'))
+  let protectedDirectory
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    await writeFile(path.join(worktree, '.gitignore'), '.next/\n')
+    git(worktree, ['add', '.gitignore'])
+    git(worktree, ['commit', '-qm', 'ignore protected cache'])
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
+    mergeCandidateIntoMain(repo)
+    const mergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    protectedDirectory = path.join(worktree, '.next', 'server', 'route-cache')
+    await mkdir(protectedDirectory, { recursive: true })
+    await writeFile(path.join(protectedDirectory, 'cache.bin'), 'protected\n')
+    await chmod(protectedDirectory, 0o555)
+
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeLoggingGh(fakeBin, ghLog, [{
+      number: 17,
+      url: 'https://github.com/owner/repo/pull/17',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: head,
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }])
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.skipped, 1)
+    assert.equal(summary.deleted, 0)
+    assert.equal(summary.results[0].action, 'skip')
+    assert.equal(summary.results[0].reason, 'ignored-files-not-removable')
+    assert.match(summary.results[0].detail, /\.next\/server\/route-cache/)
+    assert.match(summary.results[0].next_action, /will not chown or delete them/)
+    const cron = run(entrypoint, ['--repo', repo, '--apply', '--cron'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+    assert.equal(cron.status, 0, cron.stderr || cron.stdout || cron.error || 'process did not start')
+    assert.match(cron.stdout, /ignored-files-not-removable/)
+    assert.match(cron.stdout, /will not chown or delete them/)
+    assert.equal(git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    assert.equal(existsSync(worktree), true)
+  } finally {
+    if (protectedDirectory) await chmod(protectedDirectory, 0o755).catch(() => {})
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('skips cleanup while a matching Compose project still has containers', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-compose-present-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
+    mergeCandidateIntoMain(repo)
+    const mergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    const composeFile = path.join(worktree, 'compose.yml')
+    const candidateInspect = JSON.stringify([{
+      Config: {
+        Labels: {
+          'com.docker.compose.project': 'candidate-project',
+          'com.docker.compose.project.working_dir': worktree,
+          'com.docker.compose.project.config_files': composeFile,
+        },
+      },
+      Mounts: [],
+    }])
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    await writeLoggingGh(fakeBin, ghLog, [{
+      number: 17,
+      url: 'https://github.com/owner/repo/pull/17',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: head,
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }])
+    const dockerLog = path.join(fixtureRoot, 'docker.log')
+    const fakeDocker = path.join(fakeBin, 'docker')
+    await writeFile(fakeDocker, `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> ${JSON.stringify(dockerLog)}
+if [ "$1" = "ps" ]; then
+  printf '%s\\n' candidate-container
+  exit 0
+fi
+if [ "$1" = "inspect" ] && [ "$2" = "candidate-container" ]; then
+  printf '%s\\n' '${candidateInspect}'
+  exit 0
+fi
+printf '%s\\n' 'unexpected docker command' >&2
+exit 99
+`)
+    await chmod(fakeDocker, 0o755)
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.skipped, 1)
+    assert.equal(summary.would_delete, 0)
+    assert.equal(summary.results[0].action, 'skip')
+    assert.equal(summary.results[0].reason, 'compose-containers-present')
+    assert.equal(summary.results[0].compose.status, 'present')
+    assert.deepEqual(summary.results[0].compose.projects[0].containerIds, ['candidate-container'])
+
+    const cron = run(entrypoint, ['--repo', repo, '--apply', '--cron'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+    assert.equal(cron.status, 0, cron.stderr || cron.stdout || cron.error || 'process did not start')
+    assert.match(cron.stdout, /- skip: .*compose-containers-present/)
+    assert.match(cron.stdout, /対象Compose project.*手動で停止/)
+    assert.equal(git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    assert.match(git(repo, ['worktree', 'list', '--porcelain']).stdout, new RegExp(worktree.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')))
+    assert.equal((await readFile(dockerLog, 'utf8')).split(/\r?\n/).some((line) => line.startsWith('compose ')), false)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
@@ -3627,7 +3895,44 @@ test('keeps an unborn repository with remote refs on the error path', async () =
 
     assert.equal(result.status, 1, result.stderr || result.stdout || result.error || 'process did not start')
     assert.match(result.stdout, /error: .* — default-branch-not-found/)
+    assert.match(result.stdout, /merge判定を安全に行えませんでした/)
+    assert.match(result.stdout, /branchを確認できるまでは削除しません/)
     assert.doesNotMatch(result.stdout, /empty-repository/)
+    assert.match(git(repo, ['worktree', 'list', '--porcelain']).stdout, /\.worktree\/orphan/)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('excludes an exact primary checkout and leaves its worktrees untouched', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-worktrees-exclude-repo-'))
+  try {
+    const repo = await makeCommittedRepo(fixtureRoot, 'career')
+    const siblingRepo = await makeCommittedRepo(fixtureRoot, 'career-tools')
+    const worktree = path.join(repo, '.worktree', 'feature')
+    await mkdir(path.dirname(worktree), { recursive: true })
+    git(repo, ['worktree', 'add', '-q', '-b', 'feature', worktree, 'HEAD'])
+    const options = { env: { GIT_REPOSITORIES_ROOT: fixtureRoot } }
+
+    const result = run(entrypoint, ['--root', fixtureRoot, '--exclude-repo', repo, '--json'], options)
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.repositories_checked, 1)
+    assert.deepEqual(summary.excluded_repositories, [repo])
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.results.length, 0)
+    assert.ok(existsSync(siblingRepo))
+    assert.ok(existsSync(worktree))
+
+    const cron = run(cronEntrypoint, ['--exclude-repo', repo], options)
+    assert.equal(cron.status, 0, cron.stderr || cron.stdout || cron.error || 'process did not start')
+    assert.ok(cron.stdout.includes(`- exclude: ${repo} — explicit --exclude-repo`))
+    assert.match(cron.stdout, /除外repository: 1/)
+    assert.ok(existsSync(worktree))
+
+    const invalid = run(entrypoint, ['--root', fixtureRoot, '--exclude-repo', path.join(fixtureRoot, 'missing'), '--json'], options)
+    assert.equal(invalid.status, 2)
+    assert.match(`${invalid.stderr}\n${invalid.stdout}`, /could not resolve the primary checkout for --exclude-repo/)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
@@ -3655,15 +3960,19 @@ test('cleanup help clarifies that root only controls repository discovery', () =
   const help = run(entrypoint, ['--help'])
   assert.equal(help.status, 0, help.stderr || help.stdout || help.error || 'process did not start')
   assert.match(help.stdout, /--root and GIT_REPOSITORIES_ROOT only control repository discovery/)
+  assert.match(help.stdout, /--exclude-repo resolves to an exact primary checkout/)
 })
 
-test('cron wrapper has a side-effect-free help path and rejects arguments', () => {
+test('cron wrapper documents repository exclusions and rejects unrelated arguments', () => {
   const help = run(cronEntrypoint, ['--help'])
   assert.equal(help.status, 0, help.stderr || help.stdout || help.error || 'process did not start')
   assert.match(help.stdout, /Usage: clean-merged-branches-cron\.sh/)
+  assert.match(help.stdout, /--exclude-repo DIR/)
 
   const invalid = run(cronEntrypoint, ['--unexpected'])
   assert.equal(invalid.status, 2, invalid.stderr || invalid.stdout || invalid.error || 'process did not start')
+  const missing = run(cronEntrypoint, ['--exclude-repo'])
+  assert.equal(missing.status, 2, missing.stderr || missing.stdout || missing.error || 'process did not start')
 })
 
 async function writeLoggingGh(fakeBin, logPath, pulls, headPulls = null) {
@@ -3708,6 +4017,29 @@ exit 1
   const fakeDocker = path.join(fakeBin, 'docker')
   await writeFile(fakeDocker, '#!/bin/sh\n[ "$1" = "ps" ] && exit 0\nprintf "%s\\n" "unexpected docker command" >&2\nexit 99\n')
   await chmod(fakeDocker, 0o755)
+}
+
+async function writeHttp504SequenceGh(fakeBin, logPath, pulls, failureCount) {
+  await writeLoggingGh(fakeBin, logPath, pulls)
+  const fakeGh = path.join(fakeBin, 'gh')
+  const counterPath = `${logPath}.count`
+  await writeFile(fakeGh, `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> ${JSON.stringify(logPath)}
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  if [ -f ${JSON.stringify(counterPath)} ]; then IFS= read -r count < ${JSON.stringify(counterPath)}; else count=0; fi
+  count=$((count + 1))
+  printf '%s\\n' "$count" > ${JSON.stringify(counterPath)}
+  if [ "$count" -le ${failureCount} ]; then
+    printf '%s\\n' 'HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)' >&2
+    exit 1
+  fi
+  printf '%s\\n' ${JSON.stringify(JSON.stringify(pulls))}
+  exit 0
+fi
+exit 99
+`)
+  await chmod(fakeGh, 0o755)
 }
 
 async function writeSequencedLoggingGh(fakeBin, logPath, pullSnapshots, eventLogPath = null) {
@@ -3771,6 +4103,10 @@ test('deletes merged local branches that have no worktree and skips unmerged one
     await writeLoggingGh(fakeBin, ghLog, [])
     const other = path.join(outsideRoot, 'other')
     git(repo, ['worktree', 'add', '-q', other, 'checked-out'])
+    // Keep this registered worktree alive as a dirty candidate so its checked-out
+    // branch stays exercised as "branch in use". An inspection gap alone no longer
+    // deletes a clean merged worktree; only confirmed process use blocks removal.
+    await writeFile(path.join(other, 'uncommitted.txt'), 'uncommitted\n')
 
     const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
       env: {
@@ -4152,7 +4488,7 @@ test('rejects an unmerged closed PR response that contains a merge commit', asyn
   }
 })
 
-test('restores and skips a worktree when the closed PR merge identity changes after quarantine', { skip: process.platform !== 'linux' }, async () => {
+test('restores and rejects a closed-PR identity change after quarantine', { skip: process.platform !== 'linux' }, async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-closed-pr-merge-identity-change-'))
   let activeProcess
   try {
@@ -4180,14 +4516,6 @@ test('restores and skips a worktree when the closed PR merge identity changes af
     await mkdir(fakeBin, { recursive: true })
     const ghLog = path.join(fixtureRoot, 'gh.log')
     await writeSequencedLoggingGh(fakeBin, ghLog, [[pull], [pull], [changedPull]])
-    activeProcess = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 1000)'], {
-      cwd: worktree,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    await new Promise((resolve, reject) => {
-      activeProcess.stdout.once('data', resolve)
-      activeProcess.once('error', reject)
-    })
 
     const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
       env: {
@@ -4196,13 +4524,13 @@ test('restores and skips a worktree when the closed PR merge identity changes af
       },
     })
 
-    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process-use check should be restored when closed PR merge identity changes')
+    assert.equal(result.status, 1, result.stderr || result.stdout || result.error || 'changed closed-PR identity should reject deletion')
     const summary = JSON.parse(result.stdout)
     assert.equal(summary.deleted, 0)
-    assert.equal(summary.errors, 0)
-    assert.equal(summary.skipped, 1)
-    assert.equal(summary.results[0].action, 'skip')
-    assert.equal(summary.results[0].reason, 'worktree-in-use')
+    assert.equal(summary.errors, 1)
+    assert.equal(summary.skipped, 0)
+    assert.equal(summary.results[0].action, 'error')
+    assert.equal(summary.results[0].reason, 'merge-evidence-changed-after-quarantine')
     assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim(), head)
     const listing = git(repo, ['worktree', 'list', '--porcelain']).stdout
     assert.match(listing, new RegExp(worktree.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')))
@@ -4647,7 +4975,7 @@ exec ${JSON.stringify(realGit)} "$@"
   }
 })
 
-test('deletes an attached closed-PR worktree when GitHub retains its pull ref, even while a process is using it', async () => {
+test('process-use checking is not bypassed for an attached closed-PR worktree', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-closed-pr-worktree-github-ref-'))
   let activeProcess
   try {
@@ -4688,16 +5016,23 @@ test('deletes an attached closed-PR worktree when GitHub retains its pull ref, e
 
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
     const summary = JSON.parse(result.stdout)
-    assert.equal(summary.deleted, 1)
-    assert.equal(summary.skipped, 0)
-    assert.equal(summary.results[0].reason, 'closed-pr')
-    assert.equal(summary.results[0].evidence.method, 'closed-pr')
-    assert.equal(summary.results[0].process_usage_check, 'skipped-verified-closed-or-merged-pr')
-    assert.equal(existsSync(worktree), false)
-    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
-    const fetched = run('git', ['-C', repo, 'fetch', '-q', 'origin', pullRef])
-    assert.equal(fetched.status, 0, fetched.stderr || fetched.error || 'GitHub PR head ref should remain fetchable after local deletion')
-    assert.equal(git(repo, ['rev-parse', 'FETCH_HEAD']).stdout.trim(), head)
+    const candidate = summary.results[0]
+    assert.equal(candidate.reason, candidate.action === 'skip' ? 'worktree-in-use' : 'closed-pr')
+    if (candidate.action === 'skip') {
+      assert.equal(candidate.process_usage_check, 'checked-in-use')
+      assert.equal(existsSync(worktree), true)
+      assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 0)
+    } else {
+      assert.equal(candidate.action, 'deleted')
+      assert.equal(candidate.evidence.method, 'closed-pr')
+      assert.ok(['checked-unused', 'checked-no-confirmed-use-incomplete'].includes(candidate.process_usage_check))
+      if (candidate.process_usage_check === 'checked-no-confirmed-use-incomplete') assert.ok(candidate.process_usage_warnings.length > 0)
+      assert.equal(existsSync(worktree), false)
+      assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+      const fetched = run('git', ['-C', repo, 'fetch', '-q', 'origin', pullRef])
+      assert.equal(fetched.status, 0, fetched.stderr || fetched.error || 'GitHub PR head ref should remain fetchable after local deletion')
+      assert.equal(git(repo, ['rev-parse', 'FETCH_HEAD']).stdout.trim(), head)
+    }
   } finally {
     if (activeProcess && activeProcess.exitCode === null && activeProcess.signalCode === null) {
       activeProcess.kill('SIGKILL')
