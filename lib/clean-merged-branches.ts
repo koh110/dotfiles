@@ -359,9 +359,13 @@ function closedPullRequestEvidenceError(repo: string, branchRef: string, expecte
   if (pull.headRefName !== branch || pull.headRefOid !== evidence.pr_head || pull.headRepository?.nameWithOwner !== target || pull.baseRefName !== evidence.base_ref) {
     return `PR #${evidence.number} head or repository changed before deletion`
   }
+  // divergedはlocal HEADとPR headのcontainment関係を要求しない。PRのCLOSED状態自体が証拠であり、
+  // recovery refの一致確認は以下のls-remoteチェックで引き続き行う。
   const headRelationVerified = evidence.head_relation === 'exact'
     ? expectedHead === pull.headRefOid
-    : evidence.head_relation === 'ancestor' && git(repo, ['merge-base', '--is-ancestor', expectedHead, pull.headRefOid]).ok
+    : evidence.head_relation === 'ancestor'
+      ? git(repo, ['merge-base', '--is-ancestor', expectedHead, pull.headRefOid]).ok
+    : evidence.head_relation === 'diverged'
   if (!headRelationVerified) return `PR #${evidence.number} no longer contains ${branchRef}@${expectedHead}`
   const recoveryRef = `refs/pull/${evidence.number}/head`
   const recovery = git(repo, ['ls-remote', 'origin', recoveryRef])
@@ -408,6 +412,13 @@ function noOpenPullRequestEvidenceError(repo: string, branchRef: string, expecte
   return null
 }
 
+// default branch宛のmerged PRはmerge commitがdefault branchから到達可能であることを要求する（stale viewをfail closedにする）。
+// 非default branch宛のmerged PRはmerge commitがdefault branchから到達可能である必要はなく、PRのMERGED状態自体が証拠。
+function mergeCommitReachableFromDefault(repo: string, evidence: any, defaultRef: string) {
+  if (git(repo, ['merge-base', '--is-ancestor', evidence.merge_commit, defaultRef]).ok) return true
+  return Boolean(evidence.base_ref && evidence.default_branch && evidence.base_ref !== evidence.default_branch)
+}
+
 async function cleanupEvidenceError(repo: string, branchRef: string, expectedHead: string, defaultRef: string, evidence: any, expectedDefaultHead: string = evidence.default_head, checkOpenPullRequest = true) {
   if (!isGitObjectId(expectedDefaultHead)) return `invalid expected default ref OID for ${defaultRef}: ${expectedDefaultHead || '<missing>'}`
   const defaultResult = git(repo, ['rev-parse', '--verify', defaultRef])
@@ -424,7 +435,7 @@ async function cleanupEvidenceError(repo: string, branchRef: string, expectedHea
     return git(repo, ['merge-base', '--is-ancestor', expectedHead, defaultRef]).ok ? null : `${branchRef}@${expectedHead} is no longer an ancestor of ${defaultRef}`
   }
   if (evidence.method === 'github-merge-commit' && evidence.merge_commit) {
-    return git(repo, ['merge-base', '--is-ancestor', evidence.merge_commit, defaultRef]).ok ? null : `merge commit ${evidence.merge_commit} is no longer reachable from ${defaultRef}`
+    return mergeCommitReachableFromDefault(repo, evidence, defaultRef) ? null : `merge commit ${evidence.merge_commit} is no longer reachable from ${defaultRef}`
   }
   if (evidence.method === 'patch-equivalence') {
     const patch = patchEquivalence(repo, expectedHead, defaultRef)
@@ -1782,14 +1793,14 @@ type PullRequestEvidenceResult = {
   mergeCommit: string | null
   prHead: string | null
   closedHead: string | null
-  headRelation: 'exact' | 'ancestor' | null
+  headRelation: 'exact' | 'ancestor' | 'diverged' | null
 } | { ok: false, code: string, error: string, repository?: string, mergeCommit?: string | null }
 type CleanupEvidence =
   | { method: 'ancestry', default_ref: string, default_head: string, repository?: string | undefined, head_ref: string }
-  | { method: 'github-merge-commit', pr: string, number: number, merged_at: string, merge_commit: string, pr_head: string, head_relation: 'exact' | 'ancestor', default_ref: string, default_head: string, repository?: string | undefined, head_ref: string }
+  | { method: 'github-merge-commit', pr: string, number: number, merged_at: string, merge_commit: string, pr_head: string, head_relation: 'exact' | 'ancestor' | 'diverged', base_ref: string, default_branch: string, default_ref: string, default_head: string, repository?: string | undefined, head_ref: string }
   | { method: 'patch-equivalence', default_ref: string, default_head: string, commit_count: number, repository?: string | undefined, head_ref: string }
   | { method: 'aggregate-patch-equivalence', default_ref: string, default_head: string, merge_base: string, commit_count: number, changed_path_count: number, repository?: string | undefined, head_ref: string }
-  | { method: 'closed-pr', pr: string, number: number, state: 'CLOSED', repository: string, head_repository: string, head_ref: string, pr_head: string, branch_head: string, head_relation: 'exact' | 'ancestor', base_ref: string, default_ref: string, default_head: string }
+  | { method: 'closed-pr', pr: string, number: number, state: 'CLOSED', repository: string, head_repository: string, head_ref: string, pr_head: string, branch_head: string, head_relation: 'exact' | 'ancestor' | 'diverged', base_ref: string, default_ref: string, default_head: string }
   | { method: 'no-open-pr', repository: string, head_ref: string, pr_query_scope: 'all-authors', default_ref: string, default_head: string }
 type CleanupEvidenceResolution =
   | { ok: false, code: string, error: string, repository?: string | undefined, pr_error?: { code: string; detail: string } }
@@ -1907,7 +1918,8 @@ function noOpenPullRequestForBranch(repo: string, branch: string): NoOpenPullReq
   return { ok: true, repository: target, openPull: null }
 }
 
-// closed PRは同一repository内の同名head branchに限って候補とし、local HEADがPR headと一致するか、その祖先であることを要求する。
+// closed PRは同一repository内の同名head branchに限って候補とし、local HEADとPR headの関係（exact/ancestor/diverged）
+// にかかわらずcleanup証拠にする。PR lifecycle（merged/closed）を根拠にする方針。
 // 同じrepositoryのopen PRがあれば、merge状態にかかわらずcleanupを止める。
 function createPullRequestLookup(repo: string, defaultName: string, defaultRef: string) {
   let context: PullRequestContext | null = null
@@ -1926,20 +1938,28 @@ function createPullRequestLookup(repo: string, defaultName: string, defaultRef: 
     const branchPulls = pulls.filter((pull) => pull.headRefName === branch)
     const openPull = branchPulls.find((pull) => pull.state === 'OPEN' && pull.headRepository?.nameWithOwner === target)
     if (openPull) return { ok: true, openPull, match: null, closedMatch: null, mergeCommit: null, prHead: null, closedHead: null, headRelation: null, repository: target }
-    let unreachable: { pull: PullRequest, mergeCommit: string | null } | null = null
-    for (const pull of branchPulls) {
-      if (pull.state !== 'MERGED' || pull.baseRefName !== defaultName) continue
+    // merged PRはlocal HEADとPR headの関係（exact/ancestor/diverged）にかかわらずcleanup証拠にする。
+    // base=default branch宛のPRはmerge commitがdefault branchから到達可能であることを要求し、到達不能ならstale viewとしてfail closedにする。
+    // 非default branch宛のPRはmerge commitがdefault branchから到達可能である必要はないが、merge commitのobjectは要求する。
+    const mergedPullEvidence = (pull: PullRequest, mergeCommit: string): PullRequestEvidenceResult => {
       const exactHead = pull.headRefOid === head
       const ancestorHead = !exactHead
         && git(repo, ['cat-file', '-e', `${pull.headRefOid}^{commit}`]).ok
         && git(repo, ['merge-base', '--is-ancestor', head, pull.headRefOid]).ok
-      if (!exactHead && !ancestorHead) continue
+      return { ok: true, match: pull, openPull: null, closedMatch: null, repository: target, mergeCommit, prHead: pull.headRefOid, headRelation: exactHead ? 'exact' : ancestorHead ? 'ancestor' : 'diverged', closedHead: null }
+    }
+    let unreachable: { pull: PullRequest, mergeCommit: string | null } | null = null
+    let nonDefaultBase: { pull: PullRequest, mergeCommit: string } | null = null
+    for (const pull of branchPulls) {
+      if (pull.state !== 'MERGED') continue
       const mergeCommit = pull.mergeCommit?.oid || null
       const mergeCommitExists = Boolean(mergeCommit && git(repo, ['cat-file', '-e', `${mergeCommit}^{commit}`]).ok)
       const mergeCommitReachable = Boolean(mergeCommitExists && mergeCommit && git(repo, ['merge-base', '--is-ancestor', mergeCommit, defaultRef]).ok)
-      if (mergeCommitReachable && mergeCommit) return { ok: true, match: pull, openPull: null, closedMatch: null, repository: target, mergeCommit, prHead: pull.headRefOid, headRelation: exactHead ? 'exact' : 'ancestor', closedHead: null }
-      unreachable ||= { pull, mergeCommit }
+      if (mergeCommitReachable && mergeCommit) return mergedPullEvidence(pull, mergeCommit)
+      if (pull.baseRefName !== defaultName && mergeCommitExists && mergeCommit) nonDefaultBase ||= { pull, mergeCommit }
+      else unreachable ||= { pull, mergeCommit }
     }
+    if (nonDefaultBase) return mergedPullEvidence(nonDefaultBase.pull, nonDefaultBase.mergeCommit)
     if (unreachable) return { ok: false, code: 'merge-evidence-unreachable', error: `PR #${unreachable.pull.number} merge commit is not reachable from ${defaultRef}`, repository: target, mergeCommit: unreachable.mergeCommit }
     for (const pull of branchPulls) {
       if (pull.state !== 'CLOSED' || pull.mergedAt !== null || pull.headRepository?.nameWithOwner !== target) continue
@@ -1947,18 +1967,16 @@ function createPullRequestLookup(repo: string, defaultName: string, defaultRef: 
       const ancestorHead = !exactHead
         && git(repo, ['cat-file', '-e', `${pull.headRefOid}^{commit}`]).ok
         && git(repo, ['merge-base', '--is-ancestor', head, pull.headRefOid]).ok
-      if (exactHead || ancestorHead) {
-        return {
-          ok: true,
-          closedMatch: pull,
-          openPull: null,
-          match: null,
-          mergeCommit: null,
-          repository: target,
-          closedHead: head,
-          headRelation: exactHead ? 'exact' : 'ancestor',
-          prHead: null,
-        }
+      return {
+        ok: true,
+        closedMatch: pull,
+        openPull: null,
+        match: null,
+        mergeCommit: null,
+        repository: target,
+        closedHead: head,
+        headRelation: exactHead ? 'exact' : ancestorHead ? 'ancestor' : 'diverged',
+        prHead: null,
       }
     }
     return { ok: true, match: null, openPull: null, closedMatch: null, mergeCommit: null, prHead: null, closedHead: null, headRelation: null, repository: target }
@@ -2007,6 +2025,7 @@ async function resolveCleanupEvidence(
   head: string,
   defaultRef: string,
   defaultHead: string,
+  defaultName: string,
   pullRequestEvidence: ReturnType<typeof createPullRequestLookup>,
 ) {
   const pr = pullRequestEvidence(branch, head)
@@ -2033,6 +2052,8 @@ async function resolveCleanupEvidence(
         merge_commit: pr.mergeCommit,
         pr_head: pr.prHead,
         head_relation: pr.headRelation,
+        base_ref: pr.match.baseRefName,
+        default_branch: defaultName,
         default_ref: defaultRef,
         default_head: defaultHead,
         repository: pr.repository,
@@ -2396,7 +2417,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       const ancestry = git(realRepo, ['merge-base', '--is-ancestor', item.head || '', defaultInfo.ref]).ok
       evidence = ancestry ? { method: 'ancestry', default_ref: defaultInfo.ref, default_head: defaultHead, repository: prGuard.repository, head_ref: branchName } : null
       if (!evidence) {
-        const resolved = await resolveCleanupEvidence(realRepo, branchName, item.head || '', defaultInfo.ref, defaultHead, pullRequestEvidence)
+        const resolved = await resolveCleanupEvidence(realRepo, branchName, item.head || '', defaultInfo.ref, defaultHead, defaultInfo.name, pullRequestEvidence)
         if (!resolved.ok) {
           results.push({ ...base, action: 'error', reason: resolved.code, detail: resolved.error, repository: resolved.repository, pr_error: ('pr_error' in resolved ? resolved.pr_error : undefined) })
           continue
@@ -2440,7 +2461,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       results.push({ ...base, action: 'error', reason: 'ancestry-changed-before-remove', evidence })
       continue
     }
-    if (evidence.method === 'github-merge-commit' && !git(realRepo, ['merge-base', '--is-ancestor', evidence.merge_commit, defaultInfo.ref]).ok) {
+    if (evidence.method === 'github-merge-commit' && !mergeCommitReachableFromDefault(realRepo, evidence, defaultInfo.ref)) {
       results.push({ ...base, action: 'error', reason: 'merge-evidence-changed-before-remove', evidence })
       continue
     }
@@ -3007,9 +3028,10 @@ function hasUnattachedLocalBranches(repo, worktrees) {
 }
 
 // Local branches that are not checked out in any worktree follow the same cleanup policy as
-// worktree candidates: the tip is an ancestor of the default branch, is an ancestor of a
-// merged GitHub PR head with a reachable merge commit, matches an exactly related closed PR,
-// has all commits patch-equivalent to the default branch, or has its complete aggregate net patch
+// worktree candidates: the tip is an ancestor of the default branch, belongs to a merged GitHub
+// PR (any head relationship; a base=default PR additionally requires its merge commit to be
+// reachable from the default branch), matches a closed unmerged PR (any head relationship), has
+// all commits patch-equivalent to the default branch, or has its complete aggregate net patch
 // from the merge base in the default tree.
 // Branches that were attached to a worktree at the start of this run are handled (or kept) by the
 // worktree pass and are not reconsidered here.
@@ -3041,7 +3063,7 @@ async function cleanupUnattachedMergedBranches(realRepo: any, apply: any, explic
     const ancestry = git(realRepo, ['merge-base', '--is-ancestor', oid, defaultInfo.ref]).ok
     let evidence: CleanupEvidence | null = ancestry ? { method: 'ancestry', default_ref: defaultInfo.ref, default_head: defaultHead, repository: prGuard.repository, head_ref: base.branch } : null
     if (!evidence) {
-      const resolved = await resolveCleanupEvidence(realRepo, base.branch, oid, defaultInfo.ref, defaultHead, pullRequestEvidence)
+      const resolved = await resolveCleanupEvidence(realRepo, base.branch, oid, defaultInfo.ref, defaultHead, defaultInfo.name, pullRequestEvidence)
       if (!resolved.ok) {
         if (resolved.code === 'patch-equivalence-query-failed' || resolved.code === 'aggregate-patch-equivalence-query-failed') {
           results.push({ ...base, action: 'error', reason: resolved.code, detail: resolved.error, repository: resolved.repository, pr_error: ('pr_error' in resolved ? resolved.pr_error : undefined) })
