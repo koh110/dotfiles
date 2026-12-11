@@ -4664,17 +4664,28 @@ test('deletes a worktree with a merged PR whose local head has diverged from the
     const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
     squashMergeCandidateIntoMain(repo)
     const mergeCommit = git(repo, ['rev-parse', 'refs/remotes/origin/main']).stdout.trim()
+    // PR headにはlocal headと無関係な実commitを使う: mainから分岐して1commit追加する。
+    // local head(feature)はPR headの祖先でも子孫でもなく、真のdiverged経路（negative-ancestry）を通す。
+    git(repo, ['checkout', '-q', '-b', 'pr-source', 'main'])
+    await writeFile(path.join(repo, 'pr-source.txt'), 'pr source\n')
+    git(repo, ['add', 'pr-source.txt'])
+    git(repo, ['commit', '-qm', 'pr source'])
+    const prHead = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    git(repo, ['checkout', '-q', 'main'])
+    git(repo, ['branch', '-D', 'pr-source'])
     const fakeBin = path.join(fixtureRoot, 'bin')
     await mkdir(fakeBin, { recursive: true })
     const ghLog = path.join(fixtureRoot, 'gh.log')
-    // PR headをlocal headと無関係なOIDにする: squash mergeではlocal headがPR headの祖先にも子孫にもならない。
+    const featureHead = git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim()
+    assert.notEqual(featureHead, prHead)
+    assert.equal(run('git', ['-C', repo, 'merge-base', '--is-ancestor', featureHead, prHead]).status, 1)
     const pull = {
       number: 7,
       url: 'https://github.com/owner/repo/pull/7',
       state: 'MERGED',
       mergedAt: '2026-01-01T00:00:00Z',
       headRefName: 'feature',
-      headRefOid: 'e'.repeat(40),
+      headRefOid: prHead,
       baseRefName: 'main',
       headRepository: { nameWithOwner: 'owner/repo' },
       mergeCommit: { oid: mergeCommit },
@@ -4715,9 +4726,20 @@ test('deletes an unattached branch merged into a non-default base PR whose local
     const devMergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
     git(repo, ['push', '-q', 'origin', 'dev'])
     git(repo, ['checkout', '-q', 'main'])
+    // PR headにはlocal headと無関係な実commitを使う: mainから分岐して1commit追加する。
+    git(repo, ['checkout', '-q', '-b', 'pr-source', 'main'])
+    await writeFile(path.join(repo, 'pr-source.txt'), 'pr source\n')
+    git(repo, ['add', 'pr-source.txt'])
+    git(repo, ['commit', '-qm', 'pr source'])
+    const prHead = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    git(repo, ['checkout', '-q', 'main'])
+    git(repo, ['branch', '-D', 'pr-source'])
     const fakeBin = path.join(fixtureRoot, 'bin')
     await mkdir(fakeBin, { recursive: true })
     const ghLog = path.join(fixtureRoot, 'gh.log')
+    const featureHead = git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim()
+    assert.notEqual(featureHead, prHead)
+    assert.equal(run('git', ['-C', repo, 'merge-base', '--is-ancestor', featureHead, prHead]).status, 1)
     // dev branch宛のmerged PR: merge commitはorigin/mainから到達不能だが、PRのMERGED状態が証拠になる。
     const pull = {
       number: 8,
@@ -4725,7 +4747,7 @@ test('deletes an unattached branch merged into a non-default base PR whose local
       state: 'MERGED',
       mergedAt: '2026-01-01T00:00:00Z',
       headRefName: 'feature',
-      headRefOid: 'e'.repeat(40),
+      headRefOid: prHead,
       baseRefName: 'dev',
       headRepository: { nameWithOwner: 'owner/repo' },
       mergeCommit: { oid: devMergeCommit },
@@ -4750,6 +4772,121 @@ test('deletes an unattached branch merged into a non-default base PR whose local
     assert.equal(featureResult.evidence.base_ref, 'dev')
     assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
     assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/dev']).stdout.trim(), devMergeCommit)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('does not delete a local branch based only on a same-named merged PR from a fork', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-fork-merged-pr-no-evidence-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
+    // merge commitをdefaultから到達可能にする: mainへ直接commitする（feature headとは無関係）。
+    await writeFile(path.join(repo, 'main-only.txt'), 'main only\n')
+    git(repo, ['add', 'main-only.txt'])
+    git(repo, ['commit', '-qm', 'main only'])
+    git(repo, ['push', '-q', 'origin', 'main'])
+    const mergeCommit = git(repo, ['rev-parse', 'refs/heads/main']).stdout.trim()
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    // forkの同名merged PR: headRefOidがlocal headと完全一致しても、target repositoryのlocal branchの証拠にしない。
+    await writeLoggingGh(fakeBin, ghLog, [{
+      number: 21,
+      url: 'https://github.com/contributor/repo/pull/21',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: head,
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'contributor/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }])
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.deleted, 0, JSON.stringify(summary.results, null, 2))
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.results[0].reason, 'merge-evidence-not-found')
+    assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/feature']).stdout.trim(), head)
+    assert.equal(existsSync(worktree), true)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('considers a closed PR when a non-default-base merged PR is missing its merge commit object', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-nondefault-missing-object-closed-pr-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    git(worktree, ['push', '-q', 'origin', 'HEAD:refs/heads/feature'])
+    git(repo, ['worktree', 'remove', worktree])
+    // closed PRのPR headにはlocal headと無関係な実commitを使う。
+    git(repo, ['checkout', '-q', '-b', 'pr-source', 'main'])
+    await writeFile(path.join(repo, 'pr-source.txt'), 'pr source\n')
+    git(repo, ['add', 'pr-source.txt'])
+    git(repo, ['commit', '-qm', 'pr source'])
+    const prHead = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/pull/9/head'])
+    git(repo, ['checkout', '-q', 'main'])
+    git(repo, ['branch', '-D', 'pr-source'])
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    // 非default branch宛のmerged PRでmerge commit objectがlocalに存在しないケース。
+    // unreachableとして記録するとCLOSED証拠や後段のフォールバックを妨げるため、証拠なしとして扱う。
+    await writeLoggingGh(fakeBin, ghLog, [
+      {
+        number: 8,
+        url: 'https://github.com/owner/repo/pull/8',
+        state: 'MERGED',
+        mergedAt: '2026-01-01T00:00:00Z',
+        headRefName: 'feature',
+        headRefOid: 'b'.repeat(40),
+        baseRefName: 'dev',
+        headRepository: { nameWithOwner: 'owner/repo' },
+        mergeCommit: { oid: 'd'.repeat(40) },
+      },
+      {
+        number: 9,
+        url: 'https://github.com/owner/repo/pull/9',
+        state: 'CLOSED',
+        mergedAt: null,
+        headRefName: 'feature',
+        headRefOid: prHead,
+        baseRefName: 'main',
+        headRepository: { nameWithOwner: 'owner/repo' },
+        mergeCommit: null,
+      },
+    ])
+
+    const featureHead = git(repo, ['rev-parse', 'refs/heads/feature']).stdout.trim()
+    assert.notEqual(featureHead, prHead)
+    assert.equal(run('git', ['-C', repo, 'merge-base', '--is-ancestor', featureHead, prHead]).status, 1)
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.deleted, 1, JSON.stringify(summary.results, null, 2))
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.results[0].reason, 'closed-pr')
+    assert.equal(summary.results[0].evidence.method, 'closed-pr')
+    assert.equal(summary.results[0].evidence.head_relation, 'diverged')
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
