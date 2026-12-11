@@ -414,9 +414,16 @@ function noOpenPullRequestEvidenceError(repo: string, branchRef: string, expecte
 
 // default branch宛のmerged PRはmerge commitがdefault branchから到達可能であることを要求する（stale viewをfail closedにする）。
 // 非default branch宛のmerged PRはmerge commitがdefault branchから到達可能である必要はなく、PRのMERGED状態自体が証拠。
-function mergeCommitReachableFromDefault(repo: string, evidence: any, defaultRef: string) {
-  if (git(repo, ['merge-base', '--is-ancestor', evidence.merge_commit, defaultRef]).ok) return true
-  return Boolean(evidence.base_ref && evidence.default_branch && evidence.base_ref !== evidence.default_branch)
+// ただしどちらの場合もmerge commit objectのlocal存在を要求する: object喪失（gc/prune等）時はfail closedし、
+// merge-baseコマンドの失敗を「非default branch宛だから通し」と誤って扱わない。失敗理由はobject喪失と到達不能を区別する。
+function mergeCommitReachableFromDefault(repo: string, evidence: any, defaultRef: string): { ok: true } | { ok: false, detail: string } {
+  if (git(repo, ['merge-base', '--is-ancestor', evidence.merge_commit, defaultRef]).ok) return { ok: true }
+  if (evidence.base_ref && evidence.default_branch && evidence.base_ref !== evidence.default_branch) {
+    return git(repo, ['cat-file', '-e', `${evidence.merge_commit}^{commit}`]).ok
+      ? { ok: true }
+      : { ok: false, detail: `merge commit ${evidence.merge_commit} object is no longer available locally (non-default base ${evidence.base_ref})` }
+  }
+  return { ok: false, detail: `merge commit ${evidence.merge_commit} is no longer reachable from ${defaultRef}` }
 }
 
 async function cleanupEvidenceError(repo: string, branchRef: string, expectedHead: string, defaultRef: string, evidence: any, expectedDefaultHead: string = evidence.default_head, checkOpenPullRequest = true) {
@@ -435,7 +442,8 @@ async function cleanupEvidenceError(repo: string, branchRef: string, expectedHea
     return git(repo, ['merge-base', '--is-ancestor', expectedHead, defaultRef]).ok ? null : `${branchRef}@${expectedHead} is no longer an ancestor of ${defaultRef}`
   }
   if (evidence.method === 'github-merge-commit' && evidence.merge_commit) {
-    return mergeCommitReachableFromDefault(repo, evidence, defaultRef) ? null : `merge commit ${evidence.merge_commit} is no longer reachable from ${defaultRef}`
+    const reachability = mergeCommitReachableFromDefault(repo, evidence, defaultRef)
+    return reachability.ok ? null : reachability.detail
   }
   if (evidence.method === 'patch-equivalence') {
     const patch = patchEquivalence(repo, expectedHead, defaultRef)
@@ -1952,12 +1960,21 @@ function createPullRequestLookup(repo: string, defaultName: string, defaultRef: 
     let nonDefaultBase: { pull: PullRequest, mergeCommit: string } | null = null
     for (const pull of branchPulls) {
       if (pull.state !== 'MERGED') continue
+      // 同一repository要件（CLOSEDパスと同じ）: head repositoryがtarget repositoryのPRのみacceptする。
+      // 同名fork PRはlocal branchのcleanup証拠にしない。さもないとbranch名の偶然的一致だけで削除許可になる。
+      if (pull.headRepository?.nameWithOwner !== target) continue
       const mergeCommit = pull.mergeCommit?.oid || null
       const mergeCommitExists = Boolean(mergeCommit && git(repo, ['cat-file', '-e', `${mergeCommit}^{commit}`]).ok)
       const mergeCommitReachable = Boolean(mergeCommitExists && mergeCommit && git(repo, ['merge-base', '--is-ancestor', mergeCommit, defaultRef]).ok)
       if (mergeCommitReachable && mergeCommit) return mergedPullEvidence(pull, mergeCommit)
-      if (pull.baseRefName !== defaultName && mergeCommitExists && mergeCommit) nonDefaultBase ||= { pull, mergeCommit }
-      else unreachable ||= { pull, mergeCommit }
+      if (pull.baseRefName !== defaultName) {
+        // 非default branch宛はdefault到達性不要だがmerge commit objectは要求する。
+        // object喪失時はそのPRを証拠なしとして扱う: unreachableとして記録すると
+        // CLOSED証拠や後段のpatch-equivalenceフォールバック より先行して妨げるため。
+        if (mergeCommitExists && mergeCommit) nonDefaultBase ||= { pull, mergeCommit }
+        continue
+      }
+      unreachable ||= { pull, mergeCommit }
     }
     if (nonDefaultBase) return mergedPullEvidence(nonDefaultBase.pull, nonDefaultBase.mergeCommit)
     if (unreachable) return { ok: false, code: 'merge-evidence-unreachable', error: `PR #${unreachable.pull.number} merge commit is not reachable from ${defaultRef}`, repository: target, mergeCommit: unreachable.mergeCommit }
@@ -2461,9 +2478,12 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       results.push({ ...base, action: 'error', reason: 'ancestry-changed-before-remove', evidence })
       continue
     }
-    if (evidence.method === 'github-merge-commit' && !mergeCommitReachableFromDefault(realRepo, evidence, defaultInfo.ref)) {
-      results.push({ ...base, action: 'error', reason: 'merge-evidence-changed-before-remove', evidence })
-      continue
+    if (evidence.method === 'github-merge-commit') {
+      const reachability = mergeCommitReachableFromDefault(realRepo, evidence, defaultInfo.ref)
+      if (!reachability.ok) {
+        results.push({ ...base, action: 'error', reason: 'merge-evidence-changed-before-remove', detail: reachability.detail, evidence })
+        continue
+      }
     }
     if (evidence.method === 'patch-equivalence') {
       const patchError = await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead)
