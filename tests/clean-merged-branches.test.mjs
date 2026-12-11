@@ -4602,12 +4602,21 @@ test('rejects a closed-PR merge identity change immediately before worktree remo
   }
 })
 
-test('does not match a closed PR to a local branch by name when their heads are unrelated', async () => {
-  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-closed-pr-unrelated-head-'))
+test('matches a closed PR to a local branch with a diverged head and deletes it', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-closed-pr-diverged-head-'))
   try {
     const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
     const head = git(worktree, ['rev-parse', 'HEAD']).stdout.trim()
     git(worktree, ['push', '-q', 'origin', 'HEAD:refs/heads/feature'])
+    // PR headをlocal branch headと無関係なcommitにする: mainから別branchを作りcommitを追加する。
+    git(repo, ['checkout', '-q', '-b', 'pr-source', 'main'])
+    await writeFile(path.join(repo, 'pr-source.txt'), 'pr source\n')
+    git(repo, ['add', 'pr-source.txt'])
+    git(repo, ['commit', '-qm', 'pr source'])
+    const prHead = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/pull/5/head'])
+    git(repo, ['checkout', '-q', 'main'])
+    git(repo, ['branch', '-D', 'pr-source'])
     git(repo, ['fetch', '-q', 'origin'])
     git(repo, ['worktree', 'remove', worktree])
     const fakeBin = path.join(fixtureRoot, 'bin')
@@ -4619,7 +4628,7 @@ test('does not match a closed PR to a local branch by name when their heads are 
       state: 'CLOSED',
       mergedAt: null,
       headRefName: 'feature',
-      headRefOid: 'f'.repeat(40),
+      headRefOid: prHead,
       baseRefName: 'main',
       headRepository: { nameWithOwner: 'owner/repo' },
       mergeCommit: null,
@@ -4635,11 +4644,112 @@ test('does not match a closed PR to a local branch by name when their heads are 
 
     assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
     const summary = JSON.parse(result.stdout)
-    assert.equal(summary.deleted, 0)
-    assert.equal(summary.skipped, 1)
-    assert.equal(summary.results[0].reason, 'merge-evidence-not-found')
-    assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/feature']).stdout.trim(), head)
+    assert.equal(summary.deleted, 1, JSON.stringify(summary.results, null, 2))
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.results[0].reason, 'closed-pr')
+    assert.equal(summary.results[0].evidence.method, 'closed-pr')
+    assert.equal(summary.results[0].evidence.head_relation, 'diverged')
+    assert.equal(summary.results[0].evidence.pr_head, prHead)
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
     assert.equal(git(repo, ['rev-parse', '--verify', 'refs/remotes/origin/feature']).stdout.trim(), head)
+    assert.ok((await ghCalls(ghLog)).some((call) => call.includes('--head feature')))
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('deletes a worktree with a merged PR whose local head has diverged from the PR head', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-pr-diverged-head-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    squashMergeCandidateIntoMain(repo)
+    const mergeCommit = git(repo, ['rev-parse', 'refs/remotes/origin/main']).stdout.trim()
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    // PR headをlocal headと無関係なOIDにする: squash mergeではlocal headがPR headの祖先にも子孫にもならない。
+    const pull = {
+      number: 7,
+      url: 'https://github.com/owner/repo/pull/7',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: 'e'.repeat(40),
+      baseRefName: 'main',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: mergeCommit },
+    }
+    await writeLoggingGh(fakeBin, ghLog, [pull])
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.deleted, 1, JSON.stringify(summary.results, null, 2))
+    assert.equal(summary.errors, 0)
+    assert.equal(summary.results[0].evidence.method, 'github-merge-commit')
+    assert.equal(summary.results[0].evidence.head_relation, 'diverged')
+    assert.equal(summary.results[0].evidence.base_ref, 'main')
+    assert.equal(summary.results[0].evidence.merge_commit, mergeCommit)
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('deletes an unattached branch merged into a non-default base PR whose local head has diverged', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'clean-merged-pr-nondefault-base-'))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    git(worktree, ['push', '-q', 'origin', 'HEAD:refs/heads/feature'])
+    git(repo, ['worktree', 'remove', worktree])
+    git(repo, ['checkout', '-q', '-b', 'dev', 'main'])
+    await writeFile(path.join(repo, 'dev.txt'), 'dev\n')
+    git(repo, ['add', 'dev.txt'])
+    git(repo, ['commit', '-qm', 'dev work'])
+    const devMergeCommit = git(repo, ['rev-parse', 'HEAD']).stdout.trim()
+    git(repo, ['push', '-q', 'origin', 'dev'])
+    git(repo, ['checkout', '-q', 'main'])
+    const fakeBin = path.join(fixtureRoot, 'bin')
+    await mkdir(fakeBin, { recursive: true })
+    const ghLog = path.join(fixtureRoot, 'gh.log')
+    // dev branch宛のmerged PR: merge commitはorigin/mainから到達不能だが、PRのMERGED状態が証拠になる。
+    const pull = {
+      number: 8,
+      url: 'https://github.com/owner/repo/pull/8',
+      state: 'MERGED',
+      mergedAt: '2026-01-01T00:00:00Z',
+      headRefName: 'feature',
+      headRefOid: 'e'.repeat(40),
+      baseRefName: 'dev',
+      headRepository: { nameWithOwner: 'owner/repo' },
+      mergeCommit: { oid: devMergeCommit },
+    }
+    await writeLoggingGh(fakeBin, ghLog, [pull])
+
+    const result = run(entrypoint, ['--repo', repo, '--apply', '--json'], {
+      env: {
+        GIT_REPOSITORIES_ROOT: fixtureRoot,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    })
+
+    assert.equal(result.status, 0, result.stderr || result.stdout || result.error || 'process did not start')
+    const summary = JSON.parse(result.stdout)
+    assert.equal(summary.deleted, 1, JSON.stringify(summary.results, null, 2))
+    assert.equal(summary.errors, 0)
+    const featureResult = summary.results.find((item) => item.branch === 'feature')
+    assert.ok(featureResult, JSON.stringify(summary.results, null, 2))
+    assert.equal(featureResult.evidence.method, 'github-merge-commit')
+    assert.equal(featureResult.evidence.head_relation, 'diverged')
+    assert.equal(featureResult.evidence.base_ref, 'dev')
+    assert.equal(run('git', ['-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/feature']).status, 1)
+    assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/dev']).stdout.trim(), devMergeCommit)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
