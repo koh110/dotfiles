@@ -12,7 +12,7 @@ import { classifyAggregatePatchFailure, aggregatePatchEquivalence as checkAggreg
 const config = loadCleanMergedBranchesConfig()
 
 function usage() {
-  process.stdout.write(`Usage: clean-merged-branches [--root DIR] [--repo DIR ...] [--default-branch NAME] [--apply] [--prune-no-open-pr-worktrees] [--json|--cron]\n\nDefault is dry-run. GIT_REPOSITORIES_ROOT defaults to $HOME/dev. --root and GIT_REPOSITORIES_ROOT only control repository discovery and do not restrict linked worktree paths. Stale worktree registrations and stale origin tracking refs covered by origin's fetch refspec are pruned first; remote branches and refs outside that refspec are retained. Only clean, unlocked linked worktrees registered by Git for a discovered repository, regardless of filesystem path, with verified merge evidence or a same-repository closed-PR head match are eligible for removal; the repository's primary checkout is never removed. Candidate worktrees are disposable and ignored content is removed before worktree deletion. Process-use checks are skipped only when GitHub verifies a same-repository merged or closed PR with a matching head; this is reported explicitly because the worktree may still be in use. The default branch must come from origin/HEAD unless explicitly supplied. A worktree is removed when its HEAD is an ancestor of that branch, when its local HEAD is an ancestor of a merged GitHub PR head with a reachable merge commit, or when all of its commits are patch-equivalent to the default branch, or when its complete aggregate net patch from the merge base is present in the default tree, or when its same-repository closed PR has the same head branch and its local head matches or precedes the PR head. A closed PR is not merge evidence; local cleanup requires its matching same-repository refs/pull/PR_NUMBER/head recovery ref to remain available, so another local ref is not required; an open PR protects its branch. Local branches not checked out in any worktree follow the same cleanup rules. Remote branches are never deleted.\n\n--prune-no-open-pr-worktrees is an explicit opt-in that requires exactly one --repo and an explicit --root; --root still only controls repository discovery, so every Git-registered linked worktree of that repository is considered regardless of its path. It is not available with --cron. A clean, unlocked, non-primary worktree becomes a candidate even without merge evidence when GitHub reports no open PR from any author, including forks, for its branch; a failed, invalid, or truncated PR query fails closed and the open-PR check is repeated for all authors immediately before removal. Applying removes only the worktree: its local branch is preserved and verified unchanged by a ref transaction. Ignored node_modules paths are treated as install-generated and removed with the worktree; any other ignored content is retained and the worktree is skipped. Dry-run does not run process-use checks and reports process_usage_check=not-run-dry-run; apply requires them and skips worktrees that are in use or cannot be inspected. This mode does not prune stale worktree registrations, origin tracking refs, remote branches, or local branches without a worktree.\n`)
+  process.stdout.write(`Usage: clean-merged-branches [--root DIR] [--repo DIR ...] [--exclude-repo DIR ...] [--default-branch NAME] [--apply] [--prune-no-open-pr-worktrees] [--json|--cron]\n\nDefault is dry-run. GIT_REPOSITORIES_ROOT defaults to $HOME/dev. --root and GIT_REPOSITORIES_ROOT only control repository discovery and do not restrict linked worktree paths. --exclude-repo resolves to an exact primary checkout or registered linked worktree and leaves that repository's worktrees and refs untouched; each excluded repository must be discovered in this run. Stale worktree registrations and stale origin tracking refs covered by origin's fetch refspec are pruned first; remote branches and refs outside that refspec are retained. Only clean, unlocked linked worktrees registered by Git for a discovered repository, regardless of filesystem path, with verified merge evidence or a same-repository closed-PR head match are eligible for removal; the repository's primary checkout is never removed. Candidate worktrees are disposable and ignored content is removed before worktree deletion. Process-use inspection scans Linux /proc and blocks deletion only when a process is confirmed to use the worktree; unreadable processes are reported as inspection warnings but do not block deletion. The default branch must come from origin/HEAD unless explicitly supplied. A worktree is removed when its HEAD is an ancestor of that branch, when its local HEAD is an ancestor of a merged GitHub PR head with a reachable merge commit, or when all of its commits are patch-equivalent to the default branch, or when its complete aggregate net patch from the merge base is present in the default tree, or when its same-repository closed PR has the same head branch and its local head matches or precedes the PR head. A closed PR is not merge evidence; local cleanup requires its matching same-repository refs/pull/PR_NUMBER/head recovery ref to remain available, so another local ref is not required; an open PR protects its branch. Local branches not checked out in any worktree follow the same cleanup rules. Remote branches are never deleted.\n\n--prune-no-open-pr-worktrees is an explicit opt-in that requires exactly one --repo and an explicit --root; --root still only controls repository discovery, so every Git-registered linked worktree of that repository is considered regardless of its path. It is not available with --cron. A clean, unlocked, non-primary worktree becomes a candidate even without merge evidence when GitHub reports no open PR from any author, including forks, for its branch; a failed, invalid, or truncated PR query fails closed and the open-PR check is repeated for all authors immediately before removal. Applying removes only the worktree: its local branch is preserved and verified unchanged by a ref transaction. Ignored node_modules paths are treated as install-generated and removed with the worktree; any other ignored content is retained and the worktree is skipped. Dry-run does not run process-use checks and reports process_usage_check=not-run-dry-run; apply reports confirmed use and inspection gaps, blocks only confirmed worktree use, and proceeds with a warning when some processes cannot be inspected. This mode does not prune stale worktree registrations, origin tracking refs, remote branches, or local branches without a worktree.\n`)
 }
 
 type RunOptions = {
@@ -864,7 +864,19 @@ function dockerInspectContainer(containerId) {
   }
 }
 
-function composeTeardownForWorktree(worktree, apply) {
+type ComposeProjectRecord = {
+  name: string
+  workingDir: string
+  configFiles: string[]
+  containerIds: string[]
+}
+
+type ComposePresenceResult =
+  | { ok: true; status: 'none'; projects: [] }
+  | { ok: true; status: 'present'; projects: ComposeProjectRecord[] }
+  | { ok: false; code: string; error: string; projects?: [] }
+
+function composePresenceForWorktree(worktree: string): ComposePresenceResult {
   const listed = run('docker', ['ps', '-aq', '--filter', 'label=com.docker.compose.project'])
   if (listed.error && listed.error.includes('ENOENT')) return { ok: false, code: 'compose-query-failed', error: commandDiagnostic('docker', ['ps', '-aq', '--filter', 'label=com.docker.compose.project'], listed) }
   if (!listed.ok) return { ok: false, code: 'compose-query-failed', error: commandDiagnostic('docker', ['ps', '-aq', '--filter', 'label=com.docker.compose.project'], listed) }
@@ -874,7 +886,14 @@ function composeTeardownForWorktree(worktree, apply) {
   const projectsByName = new Map()
   for (const containerId of containerIds) {
     const inspected = dockerInspectContainer(containerId)
-    if (!inspected.ok) return inspected
+    if (!inspected.ok) {
+      return {
+        ok: false,
+        code: ('code' in inspected ? inspected.code : undefined) || 'compose-inspect-failed',
+        error: ('error' in inspected ? inspected.error : undefined) || 'docker inspect failed',
+        projects: [],
+      }
+    }
     const record = inspected.record
     const labels = record.Config?.Labels || {}
     const projectName = labels['com.docker.compose.project']
@@ -911,20 +930,7 @@ function composeTeardownForWorktree(worktree, apply) {
     })
   }
   if (projects.size === 0) return { ok: true, status: 'none', projects: [] }
-  if (!apply) return { ok: true, status: 'planned', projects: [...projects.values()] }
-
-  const teardowns = []
-  for (const project of projects.values()) {
-    const args = ['compose', '-p', project.name]
-    for (const configFile of project.configFiles) args.push('-f', configFile)
-    args.push('down', '--remove-orphans')
-    const stopped = run('docker', args)
-    const readBack = run('docker', ['ps', '-aq', '--filter', `label=com.docker.compose.project=${project.name}`])
-    if (!stopped.ok) return { ok: false, code: 'compose-down-failed', error: commandDiagnostic('docker', args, stopped), projects: teardowns }
-    if (!readBack.ok || readBack.stdout.trim()) return { ok: false, code: 'compose-containers-still-running', error: commandDiagnostic('docker', ['ps', '-aq', '--filter', `label=com.docker.compose.project=${project.name}`], readBack), projects: teardowns }
-    teardowns.push({ ...project, command: commandText('docker', args), status: 'stopped', readBack: '0 running containers' })
-  }
-  return { ok: true, status: 'stopped', projects: teardowns }
+  return { ok: true, status: 'present', projects: [...projects.values()] }
 }
 
 function shellQuote(value) {
@@ -1509,6 +1515,86 @@ function processErrorCode(error: unknown) {
   return error && typeof error === 'object' && 'code' in error ? error.code : undefined
 }
 
+type IgnoredPathRemovalResult = { ok: true; blockedPaths: string[] } | { ok: false; error: string }
+
+async function inspectIgnoredPathRemoval(worktree: string, ignoredResult: { stdout: string }): Promise<IgnoredPathRemovalResult> {
+  const root = path.resolve(worktree)
+  const blockedPaths = new Set<string>()
+  for (const rawPath of ignoredResult.stdout.split('\0').filter(Boolean)) {
+    const target = path.resolve(root, rawPath)
+    if (!isSameOrWithin(target, root)) return { ok: false, error: `ignored path escapes worktree: ${rawPath}` }
+    let targetStat
+    try {
+      targetStat = await fs.lstat(target)
+    } catch (error) {
+      if (processErrorCode(error) === 'ENOENT') continue
+      return { ok: false, error: `ignored path could not be inspected (${rawPath}): ${errorText(error)}` }
+    }
+    let directory = targetStat.isDirectory() && !targetStat.isSymbolicLink() ? target : path.dirname(target)
+    while (isSameOrWithin(directory, root)) {
+      let directoryStat
+      try {
+        directoryStat = await fs.lstat(directory)
+      } catch (error) {
+        if (processErrorCode(error) === 'ENOENT') break
+        return { ok: false, error: `ignored path parent could not be inspected (${path.relative(root, directory) || '.'}): ${errorText(error)}` }
+      }
+      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) break
+      try {
+        await fs.access(directory, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK)
+      } catch (error) {
+        const code = processErrorCode(error)
+        if (code === 'ENOENT') break
+        if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+          blockedPaths.add(path.relative(root, directory) || '.')
+          break
+        }
+        return { ok: false, error: `ignored directory writability could not be verified (${path.relative(root, directory) || '.'}): ${errorText(error)}` }
+      }
+      if (directory === root) break
+      directory = path.dirname(directory)
+    }
+    if (blockedPaths.size > 0) return { ok: true, blockedPaths: [...blockedPaths] }
+    if (targetStat.isDirectory() && !targetStat.isSymbolicLink()) {
+      const pendingDirectories = [target]
+      let inspectedDirectories = 0
+      while (pendingDirectories.length > 0) {
+        const current = pendingDirectories.pop() as string
+        inspectedDirectories += 1
+        if (inspectedDirectories > 20_000) return { ok: false, error: `ignored directory inspection limit exceeded while checking ${rawPath}` }
+        try {
+          await fs.access(current, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK)
+        } catch (error) {
+          const code = processErrorCode(error)
+          if (code === 'ENOENT') continue
+          if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+            blockedPaths.add(path.relative(root, current) || '.')
+            break
+          }
+          return { ok: false, error: `ignored directory writability could not be verified (${path.relative(root, current) || '.'}): ${errorText(error)}` }
+        }
+        let entries
+        try {
+          entries = await fs.readdir(current, { withFileTypes: true })
+        } catch (error) {
+          const code = processErrorCode(error)
+          if (code === 'ENOENT') continue
+          if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+            blockedPaths.add(path.relative(root, current) || '.')
+            break
+          }
+          return { ok: false, error: `ignored directory contents could not be inspected (${path.relative(root, current) || '.'}): ${errorText(error)}` }
+        }
+        for (const entry of entries) {
+          if (entry.isDirectory()) pendingDirectories.push(path.join(current, entry.name))
+        }
+      }
+      if (blockedPaths.size > 0) return { ok: true, blockedPaths: [...blockedPaths] }
+    }
+  }
+  return { ok: true, blockedPaths: [...blockedPaths] }
+}
+
 function processPathIsWithin(target: string, value: string) {
   const pathname = value.endsWith(' (deleted)') ? value.slice(0, -' (deleted)'.length) : value
   return path.isAbsolute(pathname) && isSameOrWithin(path.resolve(pathname), target)
@@ -1520,7 +1606,7 @@ async function processStartTime(pid: string) {
     const closingParen = stat.lastIndexOf(')')
     if (closingParen < 0) return { ok: false, error: `/proc/${pid}/stat has no process-name terminator` }
     const startTime = stat.slice(closingParen + 2).trim().split(/\s+/)[19]
-    if (!/^\d+$/.test(startTime || '')) return { ok: false, error: `/proc/${pid}/stat has an invalid start time` }
+    if (typeof startTime !== 'string' || !/^\d+$/.test(startTime)) return { ok: false, error: `/proc/${pid}/stat has an invalid start time` }
     return { ok: true, startTime }
   } catch (error) {
     if (processErrorCode(error) === 'ENOENT') return { ok: true, gone: true }
@@ -1539,45 +1625,67 @@ async function processLink(pid: string, name: string) {
 }
 
 async function processUsesWorktree(worktreePath: string) {
+  const inspectionErrors: string[] = []
+  let totalInspectionErrors = 0
+  const noteInspectionError = (error: string) => {
+    totalInspectionErrors += 1
+    if (inspectionErrors.length < 20) inspectionErrors.push(error)
+  }
+  const result = (used: boolean, details: { pid?: string; location?: string; inspection_errors?: string[]; inspection_error_count?: number; inspection_complete?: boolean } = {}) => ({
+    ok: true,
+    used,
+    inspection_complete: totalInspectionErrors === 0,
+    inspection_errors: inspectionErrors,
+    inspection_error_count: totalInspectionErrors,
+    ...details,
+  })
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') {
-    return { ok: false, error: 'process-usage inspection requires Linux /proc and a process UID' }
+    return result(false, { inspection_errors: ['process-usage inspection requires Linux /proc and a process UID'], inspection_error_count: 1, inspection_complete: false })
   }
   let target: string
   try {
     target = await fs.realpath(worktreePath)
   } catch (error) {
-    return { ok: false, error: `worktree realpath could not be read: ${errorText(error)}` }
+    return result(false, { inspection_errors: [`worktree realpath could not be read: ${errorText(error)}`], inspection_error_count: 1, inspection_complete: false })
   }
-  let entries
+  let entries: string[]
   try {
     entries = await fs.readdir('/proc')
   } catch (error) {
-    return { ok: false, error: `/proc could not be listed: ${errorText(error)}` }
+    return result(false, { inspection_errors: [`/proc could not be listed: ${errorText(error)}`], inspection_error_count: 1, inspection_complete: false })
   }
 
   for (const pid of entries) {
     if (!/^\d+$/.test(pid)) continue
-    let status
+    let status: string
     try {
       status = await fs.readFile(`/proc/${pid}/status`, 'utf8')
     } catch (error) {
       if (processErrorCode(error) === 'ENOENT') continue
-      return { ok: false, error: `/proc/${pid}/status could not be read: ${errorText(error)}` }
+      noteInspectionError(`/proc/${pid}/status could not be read: ${errorText(error)}`)
+      continue
     }
     const uidLine = status.split('\n').find((line) => line.startsWith('Uid:'))
     const uidValues = uidLine?.trim().split(/\s+/).slice(1).map(Number)
     if (!uidValues || uidValues.length < 4 || uidValues.some((value) => !Number.isInteger(value))) {
-      return { ok: false, error: `/proc/${pid}/status has an invalid UID record` }
+      noteInspectionError(`/proc/${pid}/status has an invalid UID record`)
+      continue
     }
     if (!uidValues.includes(process.getuid())) continue
     const processName = status.split('\n').find((line) => line.startsWith('Name:'))?.slice('Name:'.length).trim()
     const before = await processStartTime(pid)
-    if (!before.ok) return { ok: false, error: before.error }
+    if (!before.ok) {
+      noteInspectionError(before.error)
+      continue
+    }
     if (before.gone) continue
-    let usage = null
+    let usage: string | null = null
     for (const name of ['cwd', 'exe']) {
       const linked = await processLink(pid, name)
-      if (!linked.ok) return { ok: false, error: `/proc/${pid} (${processName || 'unknown'})/${name} could not be read: ${linked.error}` }
+      if (!linked.ok) {
+        noteInspectionError(`/proc/${pid} (${processName || 'unknown'})/${name} could not be read: ${linked.error}`)
+        continue
+      }
       if (linked.path && processPathIsWithin(target, linked.path)) {
         usage = name
         break
@@ -1589,12 +1697,14 @@ async function processUsesWorktree(worktreePath: string) {
         descriptors = await fs.readdir(`/proc/${pid}/fd`)
       } catch (error) {
         const code = processErrorCode(error)
-        if (code === 'ENOENT') descriptors = []
-        else return { ok: false, error: `/proc/${pid}/fd could not be listed: ${errorText(error)}` }
+        if (code !== 'ENOENT') noteInspectionError(`/proc/${pid}/fd could not be listed: ${errorText(error)}`)
       }
-      for (const descriptor of descriptors || []) {
+      for (const descriptor of descriptors) {
         const linked = await processLink(pid, `fd/${descriptor}`)
-        if (!linked.ok) return { ok: false, error: linked.error }
+        if (!linked.ok) {
+          noteInspectionError(linked.error)
+          continue
+        }
         if (linked.path && processPathIsWithin(target, linked.path)) {
           usage = `fd/${descriptor}`
           break
@@ -1603,12 +1713,18 @@ async function processUsesWorktree(worktreePath: string) {
     }
 
     const after = await processStartTime(pid)
-    if (!after.ok) return { ok: false, error: after.error }
+    if (!after.ok) {
+      noteInspectionError(after.error)
+      continue
+    }
     if (after.gone) continue
-    if (after.startTime !== before.startTime) return { ok: false, error: `process ${pid} identity changed during worktree usage inspection` }
-    if (usage) return { ok: true, used: true, pid, location: usage }
+    if (after.startTime !== before.startTime) {
+      noteInspectionError(`process ${pid} identity changed during worktree usage inspection`)
+      continue
+    }
+    if (usage) return result(true, { pid, location: usage })
   }
-  return { ok: true, used: false }
+  return result(false)
 }
 
 function remoteDefaultState(repo, expectedName, explicit = false) {
@@ -1682,6 +1798,7 @@ type CleanupEvidenceResolution =
 const PULL_REQUEST_BATCH_LIMIT = 1000
 const PULL_REQUEST_BRANCH_LIMIT = 100
 const PULL_REQUEST_FIELDS = 'number,url,state,mergedAt,headRefName,headRefOid,baseRefName,headRepository,mergeCommit'
+const GITHUB_QUERY_RETRY_DELAY_MS = 1_000
 
 function validatePullList(pulls: unknown, oidLength: number): PullListValidation {
   if (!Array.isArray(pulls)) return { ok: false, error: 'gh pr list response must be an array' }
@@ -1738,6 +1855,21 @@ function validatePullList(pulls: unknown, oidLength: number): PullListValidation
   return { ok: true, pulls: validatedPulls }
 }
 
+function isTransientGitHubQueryFailure(diagnostic: string) {
+  return (['HTTP 500:', 'HTTP 502:', 'HTTP 503:', 'HTTP 504:'] as const).some((status) => {
+    return diagnostic.includes(status)
+  }) || diagnostic.includes('ETIMEDOUT')
+}
+
+function runGitHubReadQuery(args: string[]) {
+  const options = { timeout: 120_000 }
+  const first = run('gh', args, options)
+  if (first.ok || !isTransientGitHubQueryFailure(`${first.stderr}\n${first.error || ''}`)) return first
+  // PR list is read-only; retry once for transient gateway/timeout failures, then fail closed.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, GITHUB_QUERY_RETRY_DELAY_MS)
+  return run('gh', args, options)
+}
+
 function queryPullRequests(target: string, oidLength: number, limit: number, headBranch: string | null = null, allAuthorsOpenOnly = false): PullRequestQuery {
   // 他者のPR由来のブランチやworktreeは再取得可能なため、認証中ユーザー自身のPRだけを証拠・保護対象にする。
   // no-open-PR modeはmerge evidenceなしで削除するため、fork由来を含む全authorのopen PRを保護対象にする。
@@ -1745,7 +1877,7 @@ function queryPullRequests(target: string, oidLength: number, limit: number, hea
     ? ['pr', 'list', '--repo', target, '--state', 'open', '--limit', String(limit), '--json', PULL_REQUEST_FIELDS]
     : ['pr', 'list', '--repo', target, '--author', '@me', '--state', 'all', '--limit', String(limit), '--json', PULL_REQUEST_FIELDS]
   if (headBranch) args.push('--head', headBranch)
-  const response = run('gh', args, { timeout: 120_000 })
+  const response = runGitHubReadQuery(args)
   if (!response.ok) return { ok: false, code: 'github-query-failed', error: (response.stderr || response.error || '').trim() }
   let decoded: unknown
   try {
@@ -1867,75 +1999,6 @@ function openPullRequestGuard(branch: string, pr: PullRequestEvidenceResult) {
     return { ok: false as const, code: pr.code, error: pr.error, repository: pr.repository }
   }
   return { ok: true as const, skip_reason: null, repository: pr.repository }
-}
-
-function skipProcessUsageCheckForClosedOrMergedPullRequest(pr: PullRequestEvidenceResult) {
-  if (!pr.ok || !pr.repository || pr.headRelation !== 'exact') return false
-  const isFromTargetRepository = (pull: PullRequest | null | undefined) => {
-    const headRepository = pull?.headRepository?.nameWithOwner
-    return Boolean(headRepository && headRepository.toLowerCase() === pr.repository?.toLowerCase())
-  }
-  return Boolean(
-    (pr.match?.state === 'MERGED' && isFromTargetRepository(pr.match))
-    || (pr.closedMatch?.state === 'CLOSED' && pr.closedMatch.mergedAt === null && pr.closedMatch.mergeCommit === null && isFromTargetRepository(pr.closedMatch))
-  )
-}
-
-function processUsageSkipEvidenceError(repo: string, branchRef: string, expectedHead: string, defaultRef: string, expectedDefaultHead: string, pr: PullRequestEvidenceResult): string | null {
-  if (!pr.ok || !pr.repository || pr.headRelation !== 'exact') return `${branchRef}@${expectedHead} no longer has exact closed/merged PR evidence`
-  const pull = pr.match || pr.closedMatch
-  if (!pull) return `${branchRef}@${expectedHead} no longer has a matching closed/merged PR`
-  const branch = branchRef.replace(/^refs\/heads\//, '')
-  if (branchRef !== `refs/heads/${branch}` || pull.headRefName !== branch || pull.headRefOid !== expectedHead) {
-    return `${branchRef}@${expectedHead} no longer exactly matches PR #${pull.number}`
-  }
-  const headRepository = pull.headRepository?.nameWithOwner
-  if (!headRepository || headRepository.toLowerCase() !== pr.repository.toLowerCase()) {
-    return `PR #${pull.number} no longer belongs to ${pr.repository}`
-  }
-  const remote = git(repo, ['config', '--get', 'remote.origin.url'])
-  if (!remote.ok) return commandDiagnostic('git', ['-C', repo, 'config', '--get', 'remote.origin.url'], remote)
-  const target = ownerRepo(remote.stdout)
-  if (!target || target.toLowerCase() !== pr.repository.toLowerCase()) return `${branchRef} repository changed before process-use waiver revalidation`
-  const defaultHead = git(repo, ['rev-parse', '--verify', defaultRef])
-  if (!defaultHead.ok || defaultHead.stdout.trim() !== expectedDefaultHead) {
-    return !defaultHead.ok
-      ? commandDiagnostic('git', ['-C', repo, 'rev-parse', '--verify', defaultRef], defaultHead)
-      : `${defaultRef} changed: ${defaultHead.stdout.trim()} != ${expectedDefaultHead}`
-  }
-  if (pull.state === 'CLOSED') {
-    if (pull.mergedAt !== null || pull.mergeCommit !== null) return `PR #${pull.number} is not a closed-unmerged PR`
-    return closedPullRequestEvidenceError(repo, branchRef, expectedHead, {
-      number: pull.number,
-      pr: pull.url,
-      repository: target,
-      head_repository: headRepository,
-      head_ref: branch,
-      pr_head: pull.headRefOid,
-      branch_head: expectedHead,
-      head_relation: 'exact',
-      base_ref: pull.baseRefName,
-    })
-  }
-  const mergeCommit = pull.mergeCommit?.oid
-  if (pull.state !== 'MERGED' || pull.mergedAt === null || !mergeCommit) return `PR #${pull.number} is no longer a matching merged PR`
-  const objectFormat = gitObjectIdLength(repo)
-  if (!objectFormat.ok) return objectFormat.error
-  const currentPulls = queryPullRequests(target, objectFormat.length, PULL_REQUEST_BRANCH_LIMIT, branch)
-  if (!currentPulls.ok) return `merged PR #${pull.number} revalidation failed: ${currentPulls.error}`
-  if (currentPulls.truncated) return `merged PR #${pull.number} revalidation returned a truncated branch list`
-  const openPull = currentPulls.pulls.find((candidate) => candidate.state === 'OPEN' && candidate.headRefName === branch && candidate.headRepository?.nameWithOwner?.toLowerCase() === target.toLowerCase())
-  if (openPull) return `open PR #${openPull.number} now protects ${branch}`
-  const current = currentPulls.pulls.find((candidate) => candidate.number === pull.number)
-  if (!current) return `merged PR #${pull.number} is no longer listed for ${branch}`
-  const currentMergeCommit = current.mergeCommit?.oid
-  if (current.url !== pull.url || current.state !== 'MERGED' || current.mergedAt !== pull.mergedAt || current.headRefName !== branch || current.headRefOid !== expectedHead || current.baseRefName !== pull.baseRefName || current.headRepository?.nameWithOwner?.toLowerCase() !== target.toLowerCase() || currentMergeCommit !== mergeCommit) {
-    return `merged PR #${pull.number} head, repository, base, or merge identity changed before process-use waiver`
-  }
-  if (!currentMergeCommit || !git(repo, ['merge-base', '--is-ancestor', currentMergeCommit, defaultRef]).ok) {
-    return `merged PR #${pull.number} merge commit is no longer reachable from ${defaultRef}`
-  }
-  return null
 }
 
 async function resolveCleanupEvidence(
@@ -2237,12 +2300,12 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
   const pullRequestEvidence = createPullRequestLookup(realRepo, defaultInfo.name, defaultInfo.ref)
   const remoteDefault = remoteDefaultState(realRepo, defaultInfo.name, Boolean(explicitDefaultBranch))
   if (!remoteDefault.ok) return prerequisiteFailure({ repo: realRepo, action: 'error', reason: remoteDefault.code, detail: remoteDefault.error })
-  if (remoteDefault.oid !== defaultHead) return prerequisiteFailure({ repo: realRepo, action: 'error', reason: 'local-default-stale', detail: `${defaultInfo.ref}=${defaultHead}, remote=${remoteDefault.oid}` })
   if (dirtyRefresh?.skipped) {
     const finalSnapshot = readDefaultWorktreeSnapshot(realRepo, dirtyRefresh.default_worktree_path, dirtyRefresh.default_worktree)
     if (!finalSnapshot.ok) return prerequisiteFailure({ repo: realRepo, action: 'error', reason: 'default-branch-refresh-failed', detail: finalSnapshot.error })
     return prerequisiteFailure({ repo: realRepo, action: 'skip', severity: 'warn', reason: dirtyRefresh.code, detail: dirtyRefresh.error, dirty_status: dirtyRefresh.dirty_status })
   }
+  if (remoteDefault.oid !== defaultHead) return prerequisiteFailure({ repo: realRepo, action: 'error', reason: 'local-default-stale', detail: `${defaultInfo.ref}=${defaultHead}, remote=${remoteDefault.oid}` })
   for (const item of worktrees) {
     const candidate = path.resolve(item.path)
     if (candidate === realRepo) continue
@@ -2288,8 +2351,17 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
     }
     const branchName = base.branch || ''
     let pullEvidence: PullRequestEvidenceResult | null = null
-    let skipProcessUseCheck = false
     let processUsageCheckResult = 'checked-unused'
+    const processUsageWarnings = new Set<string>()
+    const recordProcessUsageInspection = (inspection: Awaited<ReturnType<typeof processUsesWorktree>>) => {
+      if (inspection.inspection_error_count > 0) {
+        processUsageCheckResult = 'checked-no-confirmed-use-incomplete'
+        for (const warning of inspection.inspection_errors) processUsageWarnings.add(warning)
+      }
+    }
+    const processUsageCheckFields = () => processUsageWarnings.size > 0
+      ? { process_usage_warnings: [...processUsageWarnings], process_usage_inspection_errors: processUsageWarnings.size }
+      : {}
     let evidence: CleanupEvidence | null = null
     if (pruneNoOpenPrWorktrees) {
       // merge evidenceの代わりに、全authorのopen PRが存在しないことを候補条件にする。
@@ -2320,9 +2392,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
         results.push({ ...base, action: 'skip', reason: prGuard.skip_reason, detail: prGuard.detail })
         continue
       }
-      // Same-repository closed/merged PR head is the declared recovery source; keep every other safety check, but do not gate on process use.
-      skipProcessUseCheck = skipProcessUsageCheckForClosedOrMergedPullRequest(pullEvidence)
-      processUsageCheckResult = skipProcessUseCheck ? 'skipped-verified-closed-or-merged-pr' : 'checked-unused'
+      // PRの状態にかかわらず、確認できたworktree利用は削除前に検査する。
       const ancestry = git(realRepo, ['merge-base', '--is-ancestor', item.head || '', defaultInfo.ref]).ok
       evidence = ancestry ? { method: 'ancestry', default_ref: defaultInfo.ref, default_head: defaultHead, repository: prGuard.repository, head_ref: branchName } : null
       if (!evidence) {
@@ -2343,14 +2413,11 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       continue
     }
     // no-open-PR modeのdry-runではprocess-use検査を行わず、その事実をprocess_usage_checkで報告する。applyでは必須。
-    if (!skipProcessUseCheck && (apply || !pruneNoOpenPrWorktrees)) {
+    if (apply || !pruneNoOpenPrWorktrees) {
       const processUsage = await processUsesWorktree(realCandidate)
-      if (!processUsage.ok) {
-        results.push({ ...base, action: 'skip', reason: 'worktree-process-check-unavailable', detail: processUsage.error, next_action: processNextAction('worktree-process-check-unavailable') })
-        continue
-      }
+      recordProcessUsageInspection(processUsage)
       if (processUsage.used) {
-        results.push({ ...base, action: 'skip', reason: 'worktree-in-use', detail: `pid ${processUsage.pid} uses ${processUsage.location}`, next_action: processNextAction('worktree-in-use') })
+        results.push({ ...base, action: 'skip', reason: 'worktree-in-use', detail: `pid ${processUsage.pid} uses ${processUsage.location}`, process_usage_check: 'checked-in-use', ...processUsageCheckFields(), next_action: processNextAction('worktree-in-use') })
         continue
       }
     }
@@ -2405,9 +2472,52 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
         continue
       }
     }
-    const compose = composeTeardownForWorktree(candidate, apply)
+    const compose = composePresenceForWorktree(candidate)
     if (!compose.ok) {
       results.push({ ...base, action: 'error', reason: compose.code, detail: compose.error, evidence, compose })
+      continue
+    }
+    if (compose.status === 'present') {
+      const projectDetails = compose.projects.map((project: { name: string; workingDir: string; configFiles: string[]; containerIds: string[] }) => {
+        const configs = project.configFiles.join(', ')
+        return `${project.name} at ${project.workingDir} (${project.containerIds.length} container(s)${configs ? `; config: ${configs}` : ''})`
+      }).join('; ')
+      results.push({
+        ...base,
+        action: 'skip',
+        reason: 'compose-containers-present',
+        detail: `Compose container records remain for ${projectDetails}; confirm and stop the exact project manually before retrying cleanup`,
+        evidence,
+        process_usage_check: processUsageCheckResult,
+        ...processUsageCheckFields(),
+        compose,
+      })
+      continue
+    }
+    const ignoredPreflight = await inspectIgnoredPathRemoval(candidate, ignoredBeforeQuarantine)
+    if (!ignoredPreflight.ok) {
+      results.push({
+        ...base,
+        action: 'skip',
+        reason: 'ignored-files-preflight-failed',
+        detail: ignoredPreflight.error,
+        next_action: 'ignored path ownership and directory permissions could not be verified; inspect the exact path manually before retrying cleanup',
+        evidence,
+        ignored_files: ignoredBeforeQuarantine.stdout.length > 0 ? ignoredFilesDetail(ignoredBeforeQuarantine) : undefined,
+      })
+      continue
+    }
+    if (ignoredPreflight.blockedPaths.length > 0) {
+      results.push({
+        ...base,
+        action: 'skip',
+        reason: 'ignored-files-not-removable',
+        detail: `ignored content is under a directory not writable by the current user: ${ignoredPreflight.blockedPaths.join(', ')}`,
+        next_action: 'inspect ownership, permissions, and process/container use for the listed paths; resolve them manually before retrying (cleanup will not chown or delete them)',
+        evidence,
+        ignored_files: ignoredBeforeQuarantine.stdout.length > 0 ? ignoredFilesDetail(ignoredBeforeQuarantine) : undefined,
+        blocked_ignored_paths: ignoredPreflight.blockedPaths,
+      })
       continue
     }
     if (evidence.method === 'closed-pr') {
@@ -2425,7 +2535,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
             ignored_files_will_be_removed: ignoredBeforeQuarantine.stdout.length > 0 ? ignoredFilesDetail(ignoredBeforeQuarantine) : undefined,
           }
         : {}
-      results.push({ ...base, action: 'would-delete', reason: cleanupReason(evidence), evidence, process_usage_check: processUsageCheckResult, compose, ignored_files: ignoredBeforeQuarantine.stdout.length > 0 ? ignoredFilesDetail(ignoredBeforeQuarantine) : undefined, ...noOpenPrPlan })
+      results.push({ ...base, action: 'would-delete', reason: cleanupReason(evidence), evidence, process_usage_check: processUsageCheckResult, ...processUsageCheckFields(), compose, ignored_files: ignoredBeforeQuarantine.stdout.length > 0 ? ignoredFilesDetail(ignoredBeforeQuarantine) : undefined, ...noOpenPrPlan })
       continue
     }
     const quarantineParent = path.dirname(realCandidate)
@@ -2490,28 +2600,21 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       results.push({ ...base, action: 'error', reason: registrationAfterQuarantineError ? 'worktree-registration-changed-after-quarantine' : 'worktree-head-or-branch-changed-after-quarantine', detail: restored.ok ? undefined : `restore failed: ${restored.stderr.trim()}`, evidence })
       continue
     }
-    if (skipProcessUseCheck && (!pullEvidence || processUsageSkipEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, defaultHead, pullEvidence))) {
-      skipProcessUseCheck = false
-      processUsageCheckResult = 'checked-unused'
-    }
-    if (!skipProcessUseCheck) {
-      const processUsageAfterQuarantine = await processUsesWorktree(quarantine)
-      if (!processUsageAfterQuarantine.ok || processUsageAfterQuarantine.used) {
-        const processReason = processUsageAfterQuarantine.ok ? 'worktree-in-use' : 'worktree-process-check-unavailable'
-        const processDetail = processUsageAfterQuarantine.ok
-          ? `pid ${processUsageAfterQuarantine.pid} uses ${processUsageAfterQuarantine.location}`
-          : processUsageAfterQuarantine.error
-        const processFailure = { action: 'skip', reason: processReason, detail: processDetail, next_action: processNextAction(processReason) }
-        const restored = await restoreQuarantine()
-        if (!restored.ok) {
-          initialFence.retain = true
-          registrationFenceFailure = true
-          results.push({ ...base, action: 'error', reason: 'worktree-process-check-failed', detail: `${processFailure.detail}; quarantine restore failed: ${restored.stderr.trim()}`, next_action: processNextAction('worktree-process-check-failed'), evidence })
-        } else {
-          results.push({ ...base, ...processFailure, evidence })
-        }
-        continue
+    const processUsageAfterQuarantine = await processUsesWorktree(quarantine)
+    recordProcessUsageInspection(processUsageAfterQuarantine)
+    if (processUsageAfterQuarantine.used) {
+      const processReason = 'worktree-in-use'
+      const processDetail = `pid ${processUsageAfterQuarantine.pid ?? 'unknown'} uses ${processUsageAfterQuarantine.location ?? 'unknown location'}`
+      const processFailure = { action: 'skip', reason: processReason, detail: processDetail, next_action: processNextAction(processReason) }
+      const restored = await restoreQuarantine()
+      if (!restored.ok) {
+        initialFence.retain = true
+        registrationFenceFailure = true
+        results.push({ ...base, action: 'error', reason: 'worktree-process-check-failed', detail: `${processFailure.detail}; quarantine restore failed: ${restored.stderr.trim()}`, next_action: processNextAction('worktree-process-check-failed'), evidence })
+      } else {
+        results.push({ ...base, ...processFailure, evidence })
       }
+      continue
     }
     const statusBeforeRemove = git(quarantine, ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain=v1', '-z', '--untracked-files=all'])
     if (!statusBeforeRemove.ok) {
@@ -2592,24 +2695,21 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
     }
     // no-open-PR modeで許容したnode_modulesはgit cleanせず、最終検査後のworktree removeで一緒に削除する。
     if (ignoredFilesPresent && evidence.method !== 'no-open-pr') {
-      if (!skipProcessUseCheck) {
-        const processUsageBeforeClean = await processUsesWorktree(quarantine)
-        if (!processUsageBeforeClean.ok || processUsageBeforeClean.used) {
-          const processReason = processUsageBeforeClean.ok ? 'worktree-in-use' : 'worktree-process-check-unavailable'
-          const processDetail = processUsageBeforeClean.ok
-            ? `pid ${processUsageBeforeClean.pid} uses ${processUsageBeforeClean.location}`
-            : processUsageBeforeClean.error
-          const processFailure = { action: 'skip', reason: processReason, detail: processDetail, next_action: processNextAction(processReason) }
-          const restored = await restoreQuarantine()
-          if (!restored.ok) {
-            initialFence.retain = true
-            registrationFenceFailure = true
-            results.push({ ...base, action: 'error', reason: 'worktree-process-check-failed', detail: `${processFailure.detail}; quarantine restore failed: ${restored.stderr.trim()}`, next_action: processNextAction('worktree-process-check-failed'), evidence })
-          } else {
-            results.push({ ...base, ...processFailure, evidence })
-          }
-          continue
+      const processUsageBeforeClean = await processUsesWorktree(quarantine)
+      recordProcessUsageInspection(processUsageBeforeClean)
+      if (processUsageBeforeClean.used) {
+        const processReason = 'worktree-in-use'
+        const processDetail = `pid ${processUsageBeforeClean.pid ?? 'unknown'} uses ${processUsageBeforeClean.location ?? 'unknown location'}`
+        const processFailure = { action: 'skip', reason: processReason, detail: processDetail, next_action: processNextAction(processReason) }
+        const restored = await restoreQuarantine()
+        if (!restored.ok) {
+          initialFence.retain = true
+          registrationFenceFailure = true
+          results.push({ ...base, action: 'error', reason: 'worktree-process-check-failed', detail: `${processFailure.detail}; quarantine restore failed: ${restored.stderr.trim()}`, next_action: processNextAction('worktree-process-check-failed'), evidence })
+        } else {
+          results.push({ ...base, ...processFailure, evidence })
         }
+        continue
       }
       const cleanArgs = ['clean', '-ffdX']
       const cleaned = git(quarantine, cleanArgs)
@@ -2710,23 +2810,20 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
         }
         return { ok: false, reason: (evidence.method === 'no-open-pr' && identity.reason) || 'worktree-identity-changed-before-remove', error: `${identity.error}${released.ok ? '' : `; content lock release failed: ${released.error}`}` }
       }
-      if (!skipProcessUseCheck) {
-        const processUsageBeforeRemove = await processUsesWorktree(quarantine)
-        if (!processUsageBeforeRemove.ok || processUsageBeforeRemove.used) {
-          const processDetail = processUsageBeforeRemove.ok
-            ? `pid ${processUsageBeforeRemove.pid} uses ${processUsageBeforeRemove.location}`
-            : processUsageBeforeRemove.error
-          const released = await releaseContentLocks()
-          if (!released.ok) {
-            initialFence.retain = true
-            registrationFenceFailure = true
-            return { ok: false, reason: 'worktree-content-lock-release-failed', error: `${processDetail}; content lock release failed: ${released.error}` }
-          }
-          return {
-            ok: false,
-            reason: processUsageBeforeRemove.ok ? 'worktree-in-use' : 'worktree-process-check-unavailable',
-            error: processDetail,
-          }
+      const processUsageBeforeRemove = await processUsesWorktree(quarantine)
+      recordProcessUsageInspection(processUsageBeforeRemove)
+      if (processUsageBeforeRemove.used) {
+        const processDetail = `pid ${processUsageBeforeRemove.pid ?? 'unknown'} uses ${processUsageBeforeRemove.location ?? 'unknown location'}`
+        const released = await releaseContentLocks()
+        if (!released.ok) {
+          initialFence.retain = true
+          registrationFenceFailure = true
+          return { ok: false, reason: 'worktree-content-lock-release-failed', error: `${processDetail}; content lock release failed: ${released.error}` }
+        }
+        return {
+          ok: false,
+          reason: 'worktree-in-use',
+          error: processDetail,
         }
       }
       return { ok: true }
@@ -2742,48 +2839,30 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
             : `${defaultInfo.ref} changed: ${latestDefaultHead.stdout.trim()} != ${defaultHead}`,
         }
       }
-      if (!(skipProcessUseCheck && evidence.method === 'closed-pr')) {
-        const latestLocalEvidenceError = await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead, false)
-        if (latestLocalEvidenceError) {
-          return {
-            ok: false,
-            reason: evidence.method === 'closed-pr' ? 'closed-pr-evidence-changed-before-remove' : 'merge-evidence-changed-before-remove',
-            error: latestLocalEvidenceError,
-          }
+      const latestLocalEvidenceError = await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead, false)
+      if (latestLocalEvidenceError) {
+        return {
+          ok: false,
+          reason: evidence.method === 'closed-pr' ? 'closed-pr-evidence-changed-before-remove' : 'merge-evidence-changed-before-remove',
+          error: latestLocalEvidenceError,
         }
       }
-      let finalProcessSkipError: string | null = null
-      if (skipProcessUseCheck) {
-        finalProcessSkipError = pullEvidence
-          ? processUsageSkipEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, defaultHead, pullEvidence)
-          : `${item.branchRef || '<missing>'}@${item.head || '<missing>'} has no closed/merged PR evidence snapshot`
-        if (finalProcessSkipError) {
-          skipProcessUseCheck = false
-          processUsageCheckResult = 'checked-unused'
+      const processUsageBeforeRefCommit = await processUsesWorktree(quarantine)
+      recordProcessUsageInspection(processUsageBeforeRefCommit)
+      if (processUsageBeforeRefCommit.used) {
+        return {
+          ok: false,
+          reason: 'worktree-in-use',
+          error: `pid ${processUsageBeforeRefCommit.pid ?? 'unknown'} uses ${processUsageBeforeRefCommit.location ?? 'unknown location'}`,
         }
       }
-      if (!skipProcessUseCheck) {
-        const processUsageBeforeRefCommit = await processUsesWorktree(quarantine)
-        if (!processUsageBeforeRefCommit.ok || processUsageBeforeRefCommit.used) {
-          return {
-            ok: false,
-            reason: processUsageBeforeRefCommit.ok ? 'worktree-in-use' : 'worktree-process-check-unavailable',
-            error: processUsageBeforeRefCommit.ok
-              ? `pid ${processUsageBeforeRefCommit.pid} uses ${processUsageBeforeRefCommit.location}`
-              : processUsageBeforeRefCommit.error,
-          }
-        }
-        processUsageCheckResult = 'checked-unused'
-        if (finalProcessSkipError && evidence.method === 'closed-pr') {
-          return { ok: false, reason: 'closed-pr-evidence-changed-before-remove', error: finalProcessSkipError }
-        }
-        const latestEvidenceError = await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead)
-        if (latestEvidenceError) {
-          return {
-            ok: false,
-            reason: evidence.method === 'closed-pr' ? 'closed-pr-evidence-changed-before-remove' : 'merge-evidence-changed-before-remove',
-            error: latestEvidenceError,
-          }
+      processUsageCheckResult = processUsageWarnings.size > 0 ? 'checked-no-confirmed-use-incomplete' : 'checked-unused'
+      const latestEvidenceError = await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead)
+      if (latestEvidenceError) {
+        return {
+          ok: false,
+          reason: evidence.method === 'closed-pr' ? 'closed-pr-evidence-changed-before-remove' : 'merge-evidence-changed-before-remove',
+          error: latestEvidenceError,
         }
       }
       if (evidence.method === 'no-open-pr') {
@@ -2892,7 +2971,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
     const branchOutcome = evidence.method === 'no-open-pr'
       ? { branch_deleted: false, branch_preserved: branchSafety.reason === 'branch-preserved' }
       : { branch_deleted: true }
-    results.push({ ...base, action: 'deleted', reason: cleanupReason(evidence), evidence, process_usage_check: processUsageCheckResult, ...branchOutcome, detail: branchSafety.detail, branch_delete_method: branchSafety.branch_delete_method, ignored_files_removed: ignoredFilesRemoved })
+    results.push({ ...base, action: 'deleted', reason: cleanupReason(evidence), evidence, process_usage_check: processUsageCheckResult, ...processUsageCheckFields(), ...branchOutcome, detail: branchSafety.detail, branch_delete_method: branchSafety.branch_delete_method, ignored_files_removed: ignoredFilesRemoved })
   }
   // no-open-PR modeはworktreeのないlocal branchを対象にしない。
   if (registrationFenceFailure || pruneNoOpenPrWorktrees) return results
@@ -3041,6 +3120,7 @@ function hasDirtyConflict(item: { dirty_status?: string }) {
 }
 
 function cronCause(item) {
+  if (item.reason === 'default-branch-not-found') return 'origin/HEADまたは明示されたdefault branchを解決できず、merge判定を安全に行えませんでした'
   if (isDefaultBranchWorktreeDirty(item)) return 'default branchのworktreeに未コミットの変更または未追跡ファイルがあります'
   if (item.reason === 'default-branch-ref-update-rejected') return 'default branchのremote-tracking ref更新が拒否されたため、このrepositoryのcleanupを見送りました'
   if (item.reason === 'stale-origin-tracking-ref') return 'origin上で削除済みのbranchに対応するlocal tracking refです'
@@ -3058,7 +3138,14 @@ function processNextAction(reason: string) {
 
 function cronNextStep(item) {
   if (item.reason === 'worktree-process-check-unavailable') return `processの使用状況を確認できなかったため削除をskipしました。${processNextAction(item.reason)}`
+  if (item.reason === 'default-branch-not-found') return 'origin/HEADとremoteの既定branchを確認し、正しい値を設定するか--default-branchを明示してから再実行してください。branchを確認できるまでは削除しません'
   if (item.reason === 'worktree-in-use') return processNextAction(item.reason)
+  if (item.reason === 'compose-containers-present') {
+    const projects = item.compose?.projects || []
+    const targets = projects.map((project: ComposeProjectRecord) => `${project.name} (${project.workingDir}; ${project.configFiles.join(', ')})`).join('; ')
+    return `対象Compose projectを確認し、手動で停止してから再実行してください: ${targets || 'project名とworking directoryを確認してください'}`
+  }
+  if (item.reason === 'ignored-files-not-removable' || item.reason === 'ignored-files-preflight-failed') return item.next_action || 'ignored pathの所有者とdirectory権限を確認し、必要な解消を手動で行ってから再実行してください。cleanupはchownや削除を行いません'
   if (item.reason === 'worktree-process-check-failed') return processNextAction(item.reason)
   if (item.reason === 'default-branch-ref-update-rejected') return '表示されたremote-tracking refの旧/新OIDとdefault branchの履歴を確認し、安全に同期してから再実行してください'
   if (isDefaultBranchWorktreeDirty(item)) {
@@ -3074,10 +3161,12 @@ function cronNextStep(item) {
 }
 
 function renderCron(summary) {
-  const importantReasons = new Set(['empty-repository', 'prunable', 'stale-origin-tracking-ref', 'origin-tracking-ref-prune-query-failed', 'origin-tracking-ref-prune-failed', 'origin-tracking-ref-prune-readback-failed', 'default-branch-dirty', 'dirty', 'locked', 'worktree-in-use', 'worktree-process-check-unavailable', 'ignored-files-query-failed', 'ignored-files-query-failed-after-quarantine', 'ignored-files-clean-failed', 'ignored-files-clean-unverified', 'worktree-state-changed-after-ignored-clean', 'missing-origin', 'non-github-origin', 'no-merge-evidence', 'open-pull-request', 'closed-pr-evidence-changed-before-remove', 'merge-evidence-unreachable', 'github-query-failed', 'github-invalid-json', 'github-invalid-response', 'git-object-format-unreadable', 'git-object-format-unsupported', 'status-failed', 'candidate-realpath-failed', 'cleanup-lock-path-failed', 'cleanup-lock-unavailable', 'cleanup-lock-initialize-failed', 'cleanup-lock-release-failed', 'worktree-prune-failed', 'worktree-prune-unresolved', 'worktree-list-after-prune-failed', 'branch-head-changed-before-remove', 'patch-equivalence-query-failed', 'patch-equivalence-changed-before-remove', 'aggregate-patch-equivalence-query-failed', 'aggregate-patch-equivalence-changed-before-remove', 'worktree-identity-changed-before-remove', 'worktree-registration-fence-failed', 'worktree-registration-fence-release-failed', 'worktree-registration-identity-failed', 'worktree-registration-changed-after-quarantine', 'worktree-content-lock-failed', 'worktree-content-lock-release-failed', 'worktree-quarantine-move-failed', 'worktree-head-or-branch-changed-after-quarantine', 'status-recheck-failed-before-remove', 'worktree-became-dirty-before-remove', 'worktree-remove-failed', 'worktree-remove-unverified', 'branch-created-during-cleanup', 'branch-head-changed-during-cleanup', 'branch-still-used', 'compose-query-failed', 'compose-inspect-failed', 'compose-identity-mismatch', 'compose-down-failed', 'compose-containers-still-running'])
+  const importantReasons = new Set(['empty-repository', 'prunable', 'stale-origin-tracking-ref', 'origin-tracking-ref-prune-query-failed', 'origin-tracking-ref-prune-failed', 'origin-tracking-ref-prune-readback-failed', 'default-branch-dirty', 'default-branch-not-found', 'dirty', 'locked', 'worktree-in-use', 'worktree-process-check-unavailable', 'ignored-files-query-failed', 'ignored-files-query-failed-after-quarantine', 'ignored-files-preflight-failed', 'ignored-files-not-removable', 'ignored-files-clean-failed', 'ignored-files-clean-unverified', 'worktree-state-changed-after-ignored-clean', 'missing-origin', 'non-github-origin', 'no-merge-evidence', 'open-pull-request', 'closed-pr-evidence-changed-before-remove', 'merge-evidence-unreachable', 'github-query-failed', 'github-invalid-json', 'github-invalid-response', 'git-object-format-unreadable', 'git-object-format-unsupported', 'status-failed', 'candidate-realpath-failed', 'cleanup-lock-path-failed', 'cleanup-lock-unavailable', 'cleanup-lock-initialize-failed', 'cleanup-lock-release-failed', 'worktree-prune-failed', 'worktree-prune-unresolved', 'worktree-list-after-prune-failed', 'branch-head-changed-before-remove', 'patch-equivalence-query-failed', 'patch-equivalence-changed-before-remove', 'aggregate-patch-equivalence-query-failed', 'aggregate-patch-equivalence-changed-before-remove', 'worktree-identity-changed-before-remove', 'worktree-registration-fence-failed', 'worktree-registration-fence-release-failed', 'worktree-registration-identity-failed', 'worktree-registration-changed-after-quarantine', 'worktree-content-lock-failed', 'worktree-content-lock-release-failed', 'worktree-quarantine-move-failed', 'worktree-head-or-branch-changed-after-quarantine', 'status-recheck-failed-before-remove', 'worktree-became-dirty-before-remove', 'worktree-remove-failed', 'worktree-remove-unverified', 'branch-created-during-cleanup', 'branch-head-changed-during-cleanup', 'branch-still-used', 'compose-query-failed', 'compose-inspect-failed', 'compose-identity-mismatch', 'compose-containers-present'])
   const report = summary.results.filter((item: { action: string; reason: string; severity?: string; path?: string }) => item.action === 'deleted' || item.action === 'error' || item.severity === 'warn' || importantReasons.has(item.reason) || (item.action === 'skip' && Boolean(item.path) && item.reason === 'merge-evidence-not-found'))
-  if (report.length === 0) return '[SILENT]\n'
+  const excludedRepos = summary.excluded_repositories || []
+  if (report.length === 0 && excludedRepos.length === 0) return '[SILENT]\n'
   const lines = ['## repository cleanup']
+  for (const repo of excludedRepos) lines.push(`- exclude: ${repo} — explicit --exclude-repo`)
   for (const item of report) {
     const target = resultTarget(item)
     const evidence = item.evidence?.pr ? ` (${item.evidence.pr})` : ''
@@ -3085,10 +3174,18 @@ function renderCron(summary) {
     const ignored = item.ignored_files_removed
       ? ` — ignored removed: ${item.ignored_files_removed.before_quarantine} before quarantine, ${item.ignored_files_removed.after_quarantine} after quarantine`
       : ''
-    const processUsageCheck = item.process_usage_check === 'skipped-verified-closed-or-merged-pr' ? ' — process使用状況はclosed/merged PRのため確認省略' : ''
+    const processUsageCheck = item.process_usage_check === 'skipped-verified-closed-or-merged-pr'
+      ? ' — process使用状況はclosed/merged PRのため確認省略'
+      : item.process_usage_check === 'checked-no-confirmed-use-incomplete'
+        ? ' — process確認に未読箇所があり、使用確認なしとして続行'
+        : ''
+    const processUsageWarnings = Array.isArray(item.process_usage_warnings) ? item.process_usage_warnings : []
     const action = item.severity === 'warn' ? 'warn' : item.action
     lines.push(`- ${action}: ${target} — ${item.reason}${evidence}${detail}${ignored}${processUsageCheck}`)
-    if (item.action === 'error' || item.severity === 'warn' || item.reason === 'worktree-process-check-unavailable' || item.reason === 'worktree-in-use') {
+    if (processUsageWarnings.length > 0) {
+      lines.push(`  process確認警告: ${processUsageWarnings.slice(0, 5).join('; ')}${processUsageWarnings.length > 5 ? `; 他 ${processUsageWarnings.length - 5} 件` : ''}`)
+    }
+    if (item.action === 'error' || item.severity === 'warn' || item.reason === 'worktree-process-check-unavailable' || item.reason === 'worktree-in-use' || item.reason === 'compose-containers-present' || item.reason === 'ignored-files-not-removable' || item.reason === 'ignored-files-preflight-failed') {
       lines.push(`  原因: ${cronCause(item)}`)
       if (isDefaultBranchWorktreeDirty(item)) lines.push(`  検出: ${item.dirty_status || '変更内容を読み取れませんでした'}`)
       const nextStep = cronNextStep(item)
@@ -3097,7 +3194,7 @@ function renderCron(summary) {
   }
   const worktreePruneSummary = summary.mode === 'dry-run' ? `stale worktree metadata prune予定: ${summary.would_prune}` : `stale worktree metadata prune済み: ${summary.pruned}`
   const originPruneSummary = summary.mode === 'dry-run' ? `origin tracking refs prune予定: ${summary.would_prune_origin_tracking_refs}` : `origin tracking refs prune済み: ${summary.origin_tracking_refs_pruned}`
-  lines.push('', `worktree削除: ${summary.deleted} / ${worktreePruneSummary} / ${originPruneSummary} / 警告: ${summary.warnings} / エラー: ${summary.errors} / 要確認skip: ${report.filter((item: { action: string }) => item.action === 'skip').length}`)
+  lines.push('', `worktree削除: ${summary.deleted} / 除外repository: ${excludedRepos.length} / ${worktreePruneSummary} / ${originPruneSummary} / 警告: ${summary.warnings} / エラー: ${summary.errors} / 要確認skip: ${report.filter((item: { action: string }) => item.action === 'skip').length}`)
   return `${lines.join('\n')}\n`
 }
 
@@ -3106,6 +3203,7 @@ async function main() {
     options: {
       root: { type: 'string' },
       repo: { type: 'string', multiple: true },
+      'exclude-repo': { type: 'string', multiple: true },
       'default-branch': { type: 'string' },
       apply: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
@@ -3130,13 +3228,23 @@ async function main() {
   const cron = values.cron
   const pruneNoOpenPrWorktrees = values['prune-no-open-pr-worktrees']
   const explicitDefaultBranch = values['default-branch'] || null
+  const excludedRepoInputs = values['exclude-repo'] || []
   if (json && cron) throw new Error('--json and --cron are mutually exclusive')
   if (pruneNoOpenPrWorktrees && cron) throw new Error('--prune-no-open-pr-worktrees cannot be combined with --cron')
   if (pruneNoOpenPrWorktrees && explicitRepos.length !== 1) throw new Error('--prune-no-open-pr-worktrees requires exactly one explicit --repo')
   if (pruneNoOpenPrWorktrees && !values.root) throw new Error('--prune-no-open-pr-worktrees requires an explicit --root (used only for repository discovery)')
   if (pruneNoOpenPrWorktrees && rootOptionCount !== 1) throw new Error('--prune-no-open-pr-worktrees requires exactly one explicit --root')
 
-  const repos = await discoverRepos(root, explicitRepos)
+  const discoveredRepos = await discoverRepos(root, explicitRepos)
+  const excludedRepoSet = new Set<string>()
+  for (const excludedPath of excludedRepoInputs) {
+    const primary = await resolvePrimaryCheckout(path.resolve(excludedPath))
+    if (!primary) throw new Error(`could not resolve the primary checkout for --exclude-repo ${excludedPath}`)
+    if (!discoveredRepos.includes(primary.repo)) throw new Error(`--exclude-repo ${excludedPath} does not match a repository in this run`)
+    excludedRepoSet.add(primary.repo)
+  }
+  const excludedRepos = [...excludedRepoSet].sort()
+  const repos = discoveredRepos.filter((repo) => !excludedRepoSet.has(repo))
   const results: Array<{ action: string; reason?: string; repo?: string; path?: string; severity?: string; [key: string]: unknown }> = []
   for (const repo of repos) results.push(...await inspectRepository(repo, apply, explicitDefaultBranch, pruneNoOpenPrWorktrees))
   const summary = {
@@ -3146,13 +3254,14 @@ async function main() {
           prune_no_open_pr_worktrees: true,
           no_open_pr_policy: {
             local_branches: 'preserved',
-            process_usage_check: apply ? 'required' : 'not-run-dry-run',
+            process_usage_check: apply ? 'confirmed-use-blocks; inspection-gaps-warn' : 'not-run-dry-run',
             ignored_content: 'ignored node_modules paths are removed with the worktree; other ignored content is retained and the worktree is skipped',
             open_pr_query: 'all authors, including forks; query failure, invalid response, or limit reached fails closed',
           },
         }
       : {}),
     root,
+    excluded_repositories: excludedRepos,
     repositories_checked: repos.length,
     candidates: results.length,
     deleted: results.filter((item) => item.action === 'deleted').length,
@@ -3172,6 +3281,7 @@ async function main() {
   else if (cron) process.stdout.write(renderCron(summary))
   else {
     process.stdout.write(`Repository cleanup (${summary.mode}): ${summary.repositories_checked} repos, ${summary.deleted} worktrees deleted, ${summary.origin_tracking_refs_pruned} origin tracking refs pruned, ${summary.would_delete} would delete, ${summary.would_prune_origin_tracking_refs} origin refs would prune, ${summary.errors} errors\n`)
+    if (excludedRepos.length > 0) process.stdout.write(`Excluded repositories: ${excludedRepos.join(', ')}\n`)
     if (pruneNoOpenPrWorktrees) {
       process.stdout.write('No-open-PR safety policy: local branches are preserved; process-use checks are not run during dry-run and are required before apply removal; ignored node_modules paths are removed, while other ignored content is retained and causes a skip.\n')
     }
