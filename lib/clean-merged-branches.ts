@@ -12,7 +12,7 @@ import { classifyAggregatePatchFailure, aggregatePatchEquivalence as checkAggreg
 const config = loadCleanMergedBranchesConfig()
 
 function usage() {
-  process.stdout.write(`Usage: clean-merged-branches [--root DIR] [--repo DIR ...] [--exclude-repo DIR ...] [--default-branch NAME] [--apply] [--prune-no-open-pr-worktrees] [--json|--cron]\n\nDefault is dry-run. GIT_REPOSITORIES_ROOT defaults to $HOME/dev. --root and GIT_REPOSITORIES_ROOT only control repository discovery and do not restrict linked worktree paths. --exclude-repo resolves to an exact primary checkout or registered linked worktree and leaves that repository's worktrees and refs untouched; each excluded repository must be discovered in this run. Stale worktree registrations and stale origin tracking refs covered by origin's fetch refspec are pruned first; remote branches and refs outside that refspec are retained. Only clean, unlocked linked worktrees registered by Git for a discovered repository, regardless of filesystem path, with verified merge evidence or a same-repository closed-PR head match are eligible for removal; the repository's primary checkout is never removed. Candidate worktrees are disposable and ignored content is removed before worktree deletion. Process-use inspection scans Linux /proc and blocks deletion only when a process is confirmed to use the worktree; unreadable processes are reported as inspection warnings but do not block deletion. The default branch must come from origin/HEAD unless explicitly supplied. A worktree is removed when its HEAD is an ancestor of that branch, when its local HEAD is an ancestor of a merged GitHub PR head with a reachable merge commit, or when all of its commits are patch-equivalent to the default branch, or when its complete aggregate net patch from the merge base is present in the default tree, or when its same-repository closed PR has the same head branch and its local head matches or precedes the PR head. A closed PR is not merge evidence; local cleanup requires its matching same-repository refs/pull/PR_NUMBER/head recovery ref to remain available, so another local ref is not required; an open PR protects its branch. Local branches not checked out in any worktree follow the same cleanup rules. Remote branches are never deleted.\n\n--prune-no-open-pr-worktrees is an explicit opt-in that requires exactly one --repo and an explicit --root; --root still only controls repository discovery, so every Git-registered linked worktree of that repository is considered regardless of its path. It is not available with --cron. A clean, unlocked, non-primary worktree becomes a candidate even without merge evidence when GitHub reports no open PR from any author, including forks, for its branch; a failed, invalid, or truncated PR query fails closed and the open-PR check is repeated for all authors immediately before removal. Applying removes only the worktree: its local branch is preserved and verified unchanged by a ref transaction. Ignored node_modules paths are treated as install-generated and removed with the worktree; any other ignored content is retained and the worktree is skipped. Dry-run does not run process-use checks and reports process_usage_check=not-run-dry-run; apply reports confirmed use and inspection gaps, blocks only confirmed worktree use, and proceeds with a warning when some processes cannot be inspected. This mode does not prune stale worktree registrations, origin tracking refs, remote branches, or local branches without a worktree.\n`)
+  process.stdout.write(`Usage: clean-merged-branches [--root DIR] [--repo DIR ...] [--exclude-repo DIR ...] [--default-branch NAME] [--apply] [--prune-no-open-pr-worktrees] [--json|--cron]\n\nDefault is dry-run. GIT_REPOSITORIES_ROOT defaults to $HOME/dev. --root and GIT_REPOSITORIES_ROOT only control repository discovery and do not restrict linked worktree paths. --exclude-repo resolves to an exact primary checkout or registered linked worktree and leaves that repository's worktrees and refs untouched; each excluded repository must be discovered in this run. Stale worktree registrations and stale origin tracking refs covered by origin's fetch refspec are pruned first; remote branches and refs outside that refspec are retained. Only clean, unlocked linked worktrees registered by Git for a discovered repository, regardless of filesystem path, with verified merge evidence or a same-repository closed-PR head match are eligible for removal; the repository's primary checkout is never removed. Candidate worktrees are disposable and ignored content is removed before worktree deletion. Process-use inspection scans Linux /proc and blocks deletion only when a process is confirmed to use the worktree; unreadable processes are reported as inspection warnings but do not block deletion. The default branch must come from origin/HEAD unless explicitly supplied. A worktree is removed when its HEAD is an ancestor of that branch, when its local HEAD is an ancestor of a merged GitHub PR head with a reachable merge commit, or when all of its commits are patch-equivalent to the default branch, or when its complete aggregate net patch from the merge base is present in the default tree, or when its same-repository closed PR has the same head branch and its local head matches or precedes the PR head. A closed PR is not merge evidence; local cleanup requires its matching same-repository refs/pull/PR_NUMBER/head recovery ref to remain available, so another local ref is not required; an open PR protects its branch. A detached-HEAD worktree is removed only when its HEAD is an ancestor of the default branch and no rebase, bisect, merge, cherry-pick, or revert is in progress; otherwise it is kept. Local branches not checked out in any worktree follow the same cleanup rules. Remote branches are never deleted.\n\n--prune-no-open-pr-worktrees is an explicit opt-in that requires exactly one --repo and an explicit --root; --root still only controls repository discovery, so every Git-registered linked worktree of that repository is considered regardless of its path. It is not available with --cron. A clean, unlocked, non-primary worktree becomes a candidate even without merge evidence when GitHub reports no open PR from any author, including forks, for its branch; a failed, invalid, or truncated PR query fails closed and the open-PR check is repeated for all authors immediately before removal. Applying removes only the worktree: its local branch is preserved and verified unchanged by a ref transaction. Ignored node_modules paths are treated as install-generated and removed with the worktree; any other ignored content is retained and the worktree is skipped. Dry-run does not run process-use checks and reports process_usage_check=not-run-dry-run; apply reports confirmed use and inspection gaps, blocks only confirmed worktree use, and proceeds with a warning when some processes cannot be inspected. This mode does not prune stale worktree registrations, origin tracking refs, remote branches, or local branches without a worktree.\n`)
 }
 
 type RunOptions = {
@@ -45,7 +45,8 @@ function git(repo: string, args: string[], options: RunOptions = {}) {
   return run('git', ['-C', repo, ...args], options)
 }
 
-async function deleteBranchRefWithCas(repo: string, ref: string, expectedOid: string, defaultRef: string, expectedDefaultHead: string, verifyUnderLock: () => Promise<string | null> | string | null = () => null, beforeCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }> = async () => ({ ok: true }), allowedWorktreePath: string | null = null, beforeRefCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }> = async () => ({ ok: true }), afterAbort: () => Promise<{ ok: boolean, error?: string }> = async () => ({ ok: true }), preserveBranch = false) {
+// refがnullの場合は、default refの検証とlockだけを行うtransactionの中でcallbackを実行する。
+async function deleteBranchRefWithCas(repo: string, ref: string | null, expectedOid: string, defaultRef: string, expectedDefaultHead: string, verifyUnderLock: () => Promise<string | null> | string | null = () => null, beforeCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }> = async () => ({ ok: true }), allowedWorktreePath: string | null = null, beforeRefCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }> = async () => ({ ok: true }), afterAbort: () => Promise<{ ok: boolean, error?: string }> = async () => ({ ok: true }), preserveBranch = false) {
   const command = ['-C', repo, 'update-ref', '--stdin']
   let stdout = ''
   let stderr = ''
@@ -89,7 +90,8 @@ async function deleteBranchRefWithCas(repo: string, ref: string, expectedOid: st
     }
   }
   // branchを保持する場合も同じtransactionでrefをlockし、commitまで期待OIDから変わっていないことを検証する。
-  child.stdin.write(`start\nverify ${defaultRef} ${expectedDefaultHead}\n${preserveBranch ? 'verify' : 'delete'} ${ref} ${expectedOid}\nprepare\n`)
+  const refCommand = ref === null ? '' : `${preserveBranch ? 'verify' : 'delete'} ${ref} ${expectedOid}\n`
+  child.stdin.write(`start\nverify ${defaultRef} ${expectedDefaultHead}\n${refCommand}prepare\n`)
   const prepareDeadline = Date.now() + 30_000
   const hasAck = (name: string) => stdout.split(/\r?\n/).includes(`${name}: ok`)
   while (!closed && Date.now() < prepareDeadline && !hasAck('prepare')) {
@@ -112,7 +114,7 @@ async function deleteBranchRefWithCas(repo: string, ref: string, expectedOid: st
     return { ok: false, committed: false, error: `${commandDiagnostic('git', ['-C', repo, 'worktree', 'list', '--porcelain', '-z'], fencedListing)}${failed.ok ? '' : `; transaction=${commandDiagnostic('git', command, failed)}`}` }
   }
   const allowedPath = allowedWorktreePath ? path.resolve(allowedWorktreePath) : null
-  const branchInUse = parseWorktrees(fencedListing.stdout).some((worktree) => {
+  const branchInUse = ref !== null && parseWorktrees(fencedListing.stdout).some((worktree) => {
     return worktree.branchRef === ref && (!allowedPath || path.resolve(worktree.path) !== allowedPath)
   })
   if (branchInUse) {
@@ -439,7 +441,7 @@ async function cleanupEvidenceError(repo: string, branchRef: string, expectedHea
     if (openPullError) return openPullError
   }
   if (evidence.method === 'ancestry') {
-    return git(repo, ['merge-base', '--is-ancestor', expectedHead, defaultRef]).ok ? null : `${branchRef}@${expectedHead} is no longer an ancestor of ${defaultRef}`
+    return git(repo, ['merge-base', '--is-ancestor', expectedHead, defaultRef]).ok ? null : `${branchRef || 'detached HEAD'}@${expectedHead} is no longer an ancestor of ${defaultRef}`
   }
   if (evidence.method === 'github-merge-commit' && evidence.merge_commit) {
     const reachability = mergeCommitReachableFromDefault(repo, evidence, defaultRef)
@@ -568,6 +570,16 @@ async function deleteLocalBranchSafely(repo: string, worktreeRecords: any[], bra
     }
   }
   return outcome
+}
+
+// detached HEADのworktreeには削除するbranchがない。HEADのcommitを保持しているのはdefault refだけなので、
+// default refをlockしたまま最終検査とworktree削除を行う。
+async function removeDetachedWorktreeSafely(repo: string, expectedHead: string, defaultRef: string, expectedDefaultHead: string, evidence: CleanupEvidence, worktreePath: string, beforeCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }>, beforeRefCommit: () => Promise<{ ok: boolean, reason?: string, error?: string }>, afterAbort: () => Promise<{ ok: boolean, error?: string }>): Promise<{ ok: boolean, reason: string, detail?: string, branch_delete_method?: string }> {
+  const removed = await deleteBranchRefWithCas(repo, null, expectedHead, defaultRef, expectedDefaultHead, async () => {
+    return cleanupEvidenceError(repo, '', expectedHead, defaultRef, evidence, expectedDefaultHead)
+  }, beforeCommit, worktreePath, beforeRefCommit, afterAbort)
+  if (removed.ok) return { ok: true, reason: 'detached-worktree-removed' }
+  return { ok: false, reason: ('reason' in removed && removed.reason) || 'detached-worktree-removal-aborted', detail: removed.error || 'detached worktree removal did not complete' }
 }
 
 function sameFileIdentity(left, right) {
@@ -985,6 +997,7 @@ type WorktreeRecord = {
   path: string
   head?: string
   branchRef?: string
+  detached?: boolean
   locked?: string
   prunable?: string
 }
@@ -1004,6 +1017,7 @@ function parseWorktrees(output: string) {
     if (key === 'worktree' && typeof value === 'string') current.path = value
     else if (key === 'HEAD' && typeof value === 'string') current.head = value
     else if (key === 'branch' && typeof value === 'string') current.branchRef = value
+    else if (key === 'detached') current.detached = true
     else if (key === 'locked') current.locked = typeof value === 'string' ? value : ''
     else if (key === 'prunable') current.prunable = typeof value === 'string' ? value : ''
   }
@@ -1011,9 +1025,50 @@ function parseWorktrees(output: string) {
   return records
 }
 
+// expectedBranchRefがnullの場合は、HEADがdetachedのままであることを要求する。
+// `symbolic-ref -q`はdetached HEADで何も出力せずstatus 1を返すため、それ以外の失敗はdetachedと扱わない。
+function worktreeBranchError(worktreePath: string, expectedBranchRef: string | null, label: string): string | null {
+  const args = ['symbolic-ref', '-q', 'HEAD']
+  const current = git(worktreePath, args)
+  const detached = current.status === 1 && !current.stdout && !current.stderr && !current.error
+  if (!current.ok && !detached) return commandDiagnostic('git', ['-C', worktreePath, ...args], current)
+  const actual = detached ? null : current.stdout.trim()
+  return actual === expectedBranchRef ? null : `${label}: ${actual || '<detached>'} != ${expectedBranchRef || '<detached>'}`
+}
+
+// detached HEADのworktreeには対応するbranch refがないため、検証対象はない。
+function branchRefHeadError(repo: string, branchRef: string | null, expectedHead: string, label: string): string | null {
+  if (branchRef === null) return null
+  const args = ['rev-parse', '--verify', branchRef]
+  const current = git(repo, args)
+  if (!current.ok) return commandDiagnostic('git', ['-C', repo, ...args], current)
+  return current.stdout.trim() === expectedHead ? null : `${label}: ${current.stdout.trim()} != ${expectedHead}`
+}
+
+const IN_PROGRESS_OPERATION_PATHS = ['rebase-merge', 'rebase-apply', 'BISECT_LOG', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer']
+
+// bisectやrebaseの途中ではHEADがdetachedになり、statusがcleanでHEADがdefault branchの祖先のこともある。
+// 進行状態はworktree固有のgit directoryにしかなく、worktreeを削除すると失われる。
+async function inProgressGitOperation(worktreePath: string): Promise<{ ok: true, operation: string | null } | { ok: false, error: string }> {
+  for (const name of IN_PROGRESS_OPERATION_PATHS) {
+    const args = ['rev-parse', '--path-format=absolute', '--git-path', name]
+    const resolved = git(worktreePath, args)
+    if (!resolved.ok) return { ok: false, error: commandDiagnostic('git', ['-C', worktreePath, ...args], resolved) }
+    const statePath = resolved.stdout.trim()
+    if (!path.isAbsolute(statePath)) return { ok: false, error: `git returned a non-absolute ${name} path: ${statePath || '<empty>'}` }
+    try {
+      await fs.lstat(statePath)
+      return { ok: true, operation: name }
+    } catch (error) {
+      if (processErrorCode(error) !== 'ENOENT') return { ok: false, error: `${statePath}: ${errorText(error)}` }
+    }
+  }
+  return { ok: true, operation: null }
+}
+
 // The prepared ref transaction protects refs, not the pathname of a worktree registration.
 // Re-read registration, filesystem identity, HEAD, and branch immediately before removal.
-async function inspectWorktreeIdentity(repo: string, worktreePath: string, expectedHead: string, expectedBranchRef: string, expectedRegistration: any, expectedLockReason: string | null = null, allowInstallGeneratedIgnored = false) {
+async function inspectWorktreeIdentity(repo: string, worktreePath: string, expectedHead: string, expectedBranchRef: string | null, expectedRegistration: any, expectedLockReason: string | null = null, allowInstallGeneratedIgnored = false) {
   const resolvedPath = path.resolve(worktreePath)
   const listingArgs = ['worktree', 'list', '--porcelain', '-z']
   const listing = git(repo, listingArgs)
@@ -1022,7 +1077,7 @@ async function inspectWorktreeIdentity(repo: string, worktreePath: string, expec
   if (!registered) return { ok: false, error: `quarantine worktree disappeared before removal: ${resolvedPath}` }
   const issues: string[] = []
   if (registered.head !== expectedHead) issues.push(`HEAD changed before removal: ${registered.head || '<missing>'} != ${expectedHead}`)
-  if (registered.branchRef !== expectedBranchRef) issues.push(`branch changed before removal: ${registered.branchRef || '<missing>'} != ${expectedBranchRef}`)
+  if ((registered.branchRef ?? null) !== expectedBranchRef) issues.push(`branch changed before removal: ${registered.branchRef || '<missing>'} != ${expectedBranchRef || '<detached>'}`)
   if (expectedLockReason !== null && registered.locked !== expectedLockReason) issues.push(`registration lock changed before removal: ${registered.locked || '<missing>'} != ${expectedLockReason}`)
   const registration = await captureWorktreeRegistrationIdentity(worktreePath)
   const registrationError = registrationIdentityMismatch(expectedRegistration, registration, 'quarantine worktree registration')
@@ -1039,8 +1094,13 @@ async function inspectWorktreeIdentity(repo: string, worktreePath: string, expec
   if (realPath !== resolvedPath) issues.push(`quarantine path changed before removal: ${realPath || '<missing>'}`)
   const head = git(worktreePath, ['rev-parse', '--verify', 'HEAD'])
   if (!head.ok || head.stdout.trim() !== expectedHead) issues.push(!head.ok ? commandDiagnostic('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], head) : `worktree HEAD changed before removal: ${head.stdout.trim()} != ${expectedHead}`)
-  const branch = git(worktreePath, ['symbolic-ref', '-q', 'HEAD'])
-  if (!branch.ok || branch.stdout.trim() !== expectedBranchRef) issues.push(!branch.ok ? commandDiagnostic('git', ['-C', worktreePath, 'symbolic-ref', '-q', 'HEAD'], branch) : `worktree branch changed before removal: ${branch.stdout.trim()} != ${expectedBranchRef}`)
+  const branchError = worktreeBranchError(worktreePath, expectedBranchRef, 'worktree branch changed before removal')
+  if (branchError) issues.push(branchError)
+  if (expectedBranchRef === null) {
+    const operation = await inProgressGitOperation(worktreePath)
+    if (!operation.ok) issues.push(operation.error)
+    else if (operation.operation) issues.push(`git operation started before removal: ${operation.operation}`)
+  }
   const statusArgs = ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain=v1', '-z', '--untracked-files=all']
   const status = git(worktreePath, statusArgs)
   if (!status.ok) issues.push(commandDiagnostic('git', ['-C', worktreePath, ...statusArgs], status))
@@ -1061,7 +1121,7 @@ async function inspectWorktreeIdentity(repo: string, worktreePath: string, expec
 // replace the registration while this lock is held. A single `--force` also
 // respects it; the cleanup's double-force is used only after all dirty-state
 // checks have passed because Git otherwise refuses to remove a locked tree.
-async function verifyWorktreeIdentityBeforeRemove(repo: string, worktreePath: string, expectedHead: string, expectedBranchRef: string, expectedRegistration: any, existingLockReason: string | null = null, allowInstallGeneratedIgnored = false) {
+async function verifyWorktreeIdentityBeforeRemove(repo: string, worktreePath: string, expectedHead: string, expectedBranchRef: string | null, expectedRegistration: any, existingLockReason: string | null = null, allowInstallGeneratedIgnored = false) {
   let acquiredHere = false
   let lockArgs = null
   if (existingLockReason === null) {
@@ -1804,7 +1864,8 @@ type PullRequestEvidenceResult = {
   headRelation: 'exact' | 'ancestor' | 'diverged' | null
 } | { ok: false, code: string, error: string, repository?: string, mergeCommit?: string | null }
 type CleanupEvidence =
-  | { method: 'ancestry', default_ref: string, default_head: string, repository?: string | undefined, head_ref: string }
+  // detached HEADのworktreeではhead_refを持たない。
+  | { method: 'ancestry', default_ref: string, default_head: string, repository?: string | undefined, head_ref?: string }
   | { method: 'github-merge-commit', pr: string, number: number, merged_at: string, merge_commit: string, pr_head: string, head_relation: 'exact' | 'ancestor' | 'diverged', base_ref: string, default_branch: string, default_ref: string, default_head: string, repository?: string | undefined, head_ref: string }
   | { method: 'patch-equivalence', default_ref: string, default_head: string, commit_count: number, repository?: string | undefined, head_ref: string }
   | { method: 'aggregate-patch-equivalence', default_ref: string, default_head: string, merge_base: string, commit_count: number, changed_path_count: number, repository?: string | undefined, head_ref: string }
@@ -2365,7 +2426,32 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       results.push({ ...base, action: 'skip', reason: 'locked', detail: item.locked })
       continue
     }
-    if (!item.branchRef?.startsWith('refs/heads/')) {
+    const branchRef = item.branchRef ?? null
+    if (branchRef === null) {
+      // no-open-PR modeはbranch名でPRを検索するため、detached HEADを対象にしない。
+      if (!item.detached || pruneNoOpenPrWorktrees) {
+        results.push({ ...base, action: 'skip', reason: 'detached-head' })
+        continue
+      }
+      const ancestryArgs = ['merge-base', '--is-ancestor', item.head || '', defaultInfo.ref]
+      const detachedAncestry = git(realRepo, ancestryArgs)
+      if (!detachedAncestry.ok) {
+        // status 1だけが「祖先ではない」を表す。それ以外は判定不能として報告する。
+        results.push(detachedAncestry.status === 1
+          ? { ...base, action: 'skip', reason: 'detached-head', detail: `detached HEAD is not an ancestor of ${defaultInfo.ref}` }
+          : { ...base, action: 'error', reason: 'detached-head-ancestry-query-failed', detail: commandDiagnostic('git', ['-C', realRepo, ...ancestryArgs], detachedAncestry) })
+        continue
+      }
+      const operation = await inProgressGitOperation(candidate)
+      if (!operation.ok) {
+        results.push({ ...base, action: 'error', reason: 'git-operation-query-failed', detail: operation.error })
+        continue
+      }
+      if (operation.operation) {
+        results.push({ ...base, action: 'skip', reason: 'git-operation-in-progress', detail: `${operation.operation} is present in the worktree git directory` })
+        continue
+      }
+    } else if (!branchRef.startsWith('refs/heads/')) {
       results.push({ ...base, action: 'skip', reason: 'detached-head' })
       continue
     }
@@ -2401,7 +2487,10 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       ? { process_usage_warnings: [...processUsageWarnings], process_usage_inspection_errors: processUsageWarnings.size }
       : {}
     let evidence: CleanupEvidence | null = null
-    if (pruneNoOpenPrWorktrees) {
+    if (branchRef === null) {
+      // 上でHEADがdefault branchの祖先であることを確認済み。branchがないためPRによる保護の対象にはならない。
+      evidence = { method: 'ancestry', default_ref: defaultInfo.ref, default_head: defaultHead }
+    } else if (pruneNoOpenPrWorktrees) {
       // merge evidenceの代わりに、全authorのopen PRが存在しないことを候補条件にする。
       const noOpenPr = noOpenPullRequestForBranch(realRepo, branchName)
       if (!noOpenPr.ok) {
@@ -2459,8 +2548,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
         continue
       }
     }
-    const refBeforeRemove = git(realRepo, ['rev-parse', '--verify', item.branchRef])
-    if (!refBeforeRemove.ok || refBeforeRemove.stdout.trim() !== item.head) {
+    if (branchRefHeadError(realRepo, branchRef, item.head || '', 'branch ref changed before removal')) {
       results.push({ ...base, action: 'error', reason: 'branch-head-changed-before-remove', evidence })
       continue
     }
@@ -2474,7 +2562,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       results.push({ ...base, action: 'error', reason: remoteBeforeRemove.ok ? 'remote-default-changed-before-remove' : remoteBeforeRemove.code, detail: remoteBeforeRemove.ok ? `${remoteBeforeRemove.oid} != ${defaultHead}` : remoteBeforeRemove.error, evidence })
       continue
     }
-    if (evidence.method === 'ancestry' && !git(realRepo, ['merge-base', '--is-ancestor', item.head, defaultInfo.ref]).ok) {
+    if (evidence.method === 'ancestry' && !git(realRepo, ['merge-base', '--is-ancestor', item.head || '', defaultInfo.ref]).ok) {
       results.push({ ...base, action: 'error', reason: 'ancestry-changed-before-remove', evidence })
       continue
     }
@@ -2621,18 +2709,18 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       const registrationError = registrationIdentityMismatch(registrationBeforeQuarantine, registration, 'restored worktree registration')
       if (registrationError) return failRestore(registrationError)
       const restoredHead = git(candidate, ['rev-parse', '--verify', 'HEAD'])
-      const restoredBranch = git(candidate, ['symbolic-ref', '-q', 'HEAD'])
-      const branchHead = git(realRepo, ['rev-parse', '--verify', item.branchRef || ''])
       if (!restoredHead.ok || restoredHead.stdout.trim() !== item.head) return failRestore(`restored worktree HEAD mismatch: ${restoredHead.ok ? restoredHead.stdout.trim() : restoredHead.stderr.trim()} != ${item.head}`)
-      if (!restoredBranch.ok || restoredBranch.stdout.trim() !== item.branchRef) return failRestore(`restored worktree branch mismatch: ${restoredBranch.ok ? restoredBranch.stdout.trim() : restoredBranch.stderr.trim()} != ${item.branchRef}`)
-      if (!branchHead.ok || branchHead.stdout.trim() !== item.head) return failRestore(`restored branch ref mismatch: ${branchHead.ok ? branchHead.stdout.trim() : branchHead.stderr.trim()} != ${item.head}`)
+      const restoredBranchError = worktreeBranchError(candidate, branchRef, 'restored worktree branch mismatch')
+      if (restoredBranchError) return failRestore(restoredBranchError)
+      const restoredRefError = branchRefHeadError(realRepo, branchRef, item.head || '', 'restored branch ref mismatch')
+      if (restoredRefError) return failRestore(restoredRefError)
       return { ok: true, stderr: '' }
     }
     const quarantinedHead = git(quarantine, ['rev-parse', '--verify', 'HEAD'])
-    const quarantinedBranch = git(quarantine, ['symbolic-ref', '-q', 'HEAD'])
+    const quarantinedBranchError = worktreeBranchError(quarantine, branchRef, 'branch changed after quarantine')
     const registrationAfterQuarantine = await captureWorktreeRegistrationIdentity(quarantine)
     const registrationAfterQuarantineError = registrationIdentityMismatch(registrationBeforeQuarantine, registrationAfterQuarantine, 'quarantine worktree registration')
-    if (!quarantinedHead.ok || quarantinedHead.stdout.trim() !== item.head || !quarantinedBranch.ok || quarantinedBranch.stdout.trim() !== item.branchRef || registrationAfterQuarantineError) {
+    if (!quarantinedHead.ok || quarantinedHead.stdout.trim() !== item.head || quarantinedBranchError || registrationAfterQuarantineError) {
       if (registrationAfterQuarantineError) {
         initialFence.retain = true
         registrationFenceFailure = true
@@ -2689,8 +2777,8 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       : undefined
     const statusAfterQuarantine = git(quarantine, ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain=v1', '-z', '--untracked-files=all'])
     const headAfterQuarantine = git(quarantine, ['rev-parse', '--verify', 'HEAD'])
-    const branchAfterQuarantine = git(quarantine, ['symbolic-ref', '-q', 'HEAD'])
-    const refAfterQuarantine = git(realRepo, ['rev-parse', '--verify', item.branchRef])
+    const branchErrorAfterQuarantine = worktreeBranchError(quarantine, branchRef, 'branch changed after quarantine')
+    const refErrorAfterQuarantine = branchRefHeadError(realRepo, branchRef, item.head || '', 'branch ref changed after quarantine')
     const defaultAfterQuarantine = git(realRepo, ['rev-parse', '--verify', defaultInfo.ref])
     const listingAfterQuarantine = git(realRepo, ['worktree', 'list', '--porcelain', '-z'])
     const registeredAfterQuarantine = listingAfterQuarantine.ok
@@ -2703,7 +2791,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       // Reported by the combined post-quarantine identity check below.
     }
     const quarantineFenceLost = !registeredAfterQuarantine || registeredAfterQuarantine.locked !== INITIAL_REGISTRATION_LOCK_REASON || realQuarantineAfterQuarantine !== path.resolve(quarantine)
-    if (!statusAfterQuarantine.ok || statusAfterQuarantine.stdout.length > 0 || !headAfterQuarantine.ok || headAfterQuarantine.stdout.trim() !== item.head || !branchAfterQuarantine.ok || branchAfterQuarantine.stdout.trim() !== item.branchRef || !refAfterQuarantine.ok || refAfterQuarantine.stdout.trim() !== item.head || !defaultAfterQuarantine.ok || defaultAfterQuarantine.stdout.trim() !== defaultHead || quarantineFenceLost) {
+    if (!statusAfterQuarantine.ok || statusAfterQuarantine.stdout.length > 0 || !headAfterQuarantine.ok || headAfterQuarantine.stdout.trim() !== item.head || branchErrorAfterQuarantine || refErrorAfterQuarantine || !defaultAfterQuarantine.ok || defaultAfterQuarantine.stdout.trim() !== defaultHead || quarantineFenceLost) {
       if (quarantineFenceLost) registrationFenceFailure = true
       const restored = await restoreQuarantine()
       results.push({ ...base, action: 'error', reason: 'worktree-state-changed-after-quarantine', detail: restored.ok ? undefined : `restore failed: ${restored.stderr.trim()}`, evidence })
@@ -2786,8 +2874,8 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
         continue
       }
       const headAfterClean = git(quarantine, ['rev-parse', '--verify', 'HEAD'])
-      const branchAfterClean = git(quarantine, ['symbolic-ref', '-q', 'HEAD'])
-      const refAfterClean = git(realRepo, ['rev-parse', '--verify', item.branchRef])
+      const branchErrorAfterClean = worktreeBranchError(quarantine, branchRef, 'branch changed after ignored cleanup')
+      const refErrorAfterClean = branchRefHeadError(realRepo, branchRef, item.head || '', 'branch ref changed after ignored cleanup')
       const defaultAfterClean = git(realRepo, ['rev-parse', '--verify', defaultInfo.ref])
       const listingAfterClean = git(realRepo, ['worktree', 'list', '--porcelain', '-z'])
       const registeredAfterClean = listingAfterClean.ok
@@ -2803,8 +2891,8 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       const mergeEvidenceAfterClean = (await cleanupEvidenceError(realRepo, item.branchRef || '', item.head || '', defaultInfo.ref, evidence, defaultHead)) === null
       const postCleanIssues = []
       if (!headAfterClean.ok || headAfterClean.stdout.trim() !== item.head) postCleanIssues.push(!headAfterClean.ok ? commandDiagnostic('git', ['-C', quarantine, 'rev-parse', '--verify', 'HEAD'], headAfterClean) : `HEAD changed after ignored cleanup: ${headAfterClean.stdout.trim()} != ${item.head}`)
-      if (!branchAfterClean.ok || branchAfterClean.stdout.trim() !== item.branchRef) postCleanIssues.push(!branchAfterClean.ok ? commandDiagnostic('git', ['-C', quarantine, 'symbolic-ref', '-q', 'HEAD'], branchAfterClean) : `branch changed after ignored cleanup: ${branchAfterClean.stdout.trim()} != ${item.branchRef}`)
-      if (!refAfterClean.ok || refAfterClean.stdout.trim() !== item.head) postCleanIssues.push(!refAfterClean.ok ? commandDiagnostic('git', ['-C', realRepo, 'rev-parse', '--verify', item.branchRef], refAfterClean) : `branch ref changed after ignored cleanup: ${refAfterClean.stdout.trim()} != ${item.head}`)
+      if (branchErrorAfterClean) postCleanIssues.push(branchErrorAfterClean)
+      if (refErrorAfterClean) postCleanIssues.push(refErrorAfterClean)
       if (!defaultAfterClean.ok || defaultAfterClean.stdout.trim() !== defaultHead) postCleanIssues.push(!defaultAfterClean.ok ? commandDiagnostic('git', ['-C', realRepo, 'rev-parse', '--verify', defaultInfo.ref], defaultAfterClean) : `default ref changed after ignored cleanup: ${defaultAfterClean.stdout.trim()} != ${defaultHead}`)
       if (!listingAfterClean.ok) postCleanIssues.push(commandDiagnostic('git', ['-C', realRepo, 'worktree', 'list', '--porcelain', '-z'], listingAfterClean))
       else if (!registeredAfterClean || registeredAfterClean.locked !== INITIAL_REGISTRATION_LOCK_REASON) {
@@ -2842,7 +2930,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       const acquiredLocks = await acquireWorktreeLocks([{ path: quarantine }], ['HEAD', 'index'])
       if (!acquiredLocks.ok) return { ok: false, reason: 'worktree-content-lock-failed', error: acquiredLocks.error }
       contentLocks = acquiredLocks
-      const identity = await verifyWorktreeIdentityBeforeRemove(realRepo, quarantine, item.head || '', item.branchRef || '', registrationBeforeQuarantine, INITIAL_REGISTRATION_LOCK_REASON, evidence.method === 'no-open-pr')
+      const identity = await verifyWorktreeIdentityBeforeRemove(realRepo, quarantine, item.head || '', branchRef, registrationBeforeQuarantine, INITIAL_REGISTRATION_LOCK_REASON, evidence.method === 'no-open-pr')
       if (!identity.ok) {
         const released = await releaseContentLocks()
         if (!released.ok) {
@@ -2968,7 +3056,9 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
       }
       return released
     }
-    const branchSafety = await deleteLocalBranchSafely(realRepo, headLockRecords, item.branchRef, item.head, defaultInfo.ref, defaultHead, evidence, quarantine, beforeCommit, beforeRefCommit, afterAbort)
+    const branchSafety = branchRef === null
+      ? await removeDetachedWorktreeSafely(realRepo, item.head || '', defaultInfo.ref, defaultHead, evidence, quarantine, beforeCommit, beforeRefCommit, afterAbort)
+      : await deleteLocalBranchSafely(realRepo, headLockRecords, branchRef, item.head || '', defaultInfo.ref, defaultHead, evidence, quarantine, beforeCommit, beforeRefCommit, afterAbort)
     if (!branchSafety.ok) {
       if (branchSafety.reason === 'worktree-in-use' || branchSafety.reason === 'worktree-process-check-unavailable') {
         const restored = await restoreQuarantine()
@@ -3011,7 +3101,7 @@ async function inspectRepositoryUnderLock(realRepo: string, apply: boolean, expl
     }
     const branchOutcome = evidence.method === 'no-open-pr'
       ? { branch_deleted: false, branch_preserved: branchSafety.reason === 'branch-preserved' }
-      : { branch_deleted: true }
+      : { branch_deleted: branchRef !== null }
     results.push({ ...base, action: 'deleted', reason: cleanupReason(evidence), evidence, process_usage_check: processUsageCheckResult, ...processUsageCheckFields(), ...branchOutcome, detail: branchSafety.detail, branch_delete_method: branchSafety.branch_delete_method, ignored_files_removed: ignoredFilesRemoved })
   }
   // no-open-PR modeはworktreeのないlocal branchを対象にしない。
