@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { access, chmod, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { spawnSync, spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
@@ -1051,6 +1051,139 @@ test('applies confirmed process-use protection to a clean merged-PR worktree', a
       await new Promise((resolve) => activeProcess.once('close', resolve))
     }
     await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+async function installDockerWithoutContainers(fixtureRoot) {
+  const fakeBin = path.join(fixtureRoot, 'bin')
+  await mkdir(fakeBin, { recursive: true })
+  const fakeDocker = path.join(fakeBin, 'docker')
+  await writeFile(fakeDocker, '#!/bin/sh\n[ "$1" = "ps" ] && exit 0\nprintf "%s\\n" "unexpected docker command" >&2\nexit 99\n')
+  await chmod(fakeDocker, 0o755)
+  return { fakeBin, options: { env: { GIT_REPOSITORIES_ROOT: fixtureRoot, PATH: `${fakeBin}:${process.env.PATH}` } } }
+}
+
+test('removes a clean detached worktree whose HEAD is an ancestor of the default branch', async () => {
+  const fixtureRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'clean-detached-ancestor-')))
+  try {
+    const { repo, worktree } = await makeRemoteCandidateRepo(fixtureRoot)
+    const detached = path.join(repo, '.worktree', 'detached')
+    git(repo, ['worktree', 'add', '-q', '--detach', detached, 'main'])
+    await writeFile(path.join(repo, '.git', 'info', 'exclude'), 'ignored.log\n.worktree/\n')
+    await writeFile(path.join(detached, 'ignored.log'), 'ignored\n')
+    const { options } = await installDockerWithoutContainers(fixtureRoot)
+
+    const dryRun = run(entrypoint, ['--json'], options)
+    assert.equal(dryRun.status, 0, dryRun.stderr || dryRun.stdout)
+    const planned = JSON.parse(dryRun.stdout).results.find((item) => item.path === detached)
+    assert.equal(planned?.action, 'would-delete', dryRun.stdout)
+    assert.equal(planned?.evidence?.method, 'ancestry')
+    assert.equal(existsSync(detached), true)
+
+    const applied = run(entrypoint, ['--apply', '--json'], options)
+    assert.equal(applied.status, 0, applied.stderr || applied.stdout)
+    const summary = JSON.parse(applied.stdout)
+    const removed = summary.results.find((item) => item.path === detached)
+    assert.equal(removed?.action, 'deleted', applied.stdout)
+    assert.equal(removed?.branch, null)
+    assert.equal(removed?.branch_deleted, false)
+    assert.equal(summary.deleted, 1)
+    assert.equal(existsSync(detached), false)
+    assert.doesNotMatch(git(repo, ['worktree', 'list', '--porcelain']).stdout, /\.worktree\/detached$/m)
+    assert.equal(existsSync(worktree), true)
+    git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feature'])
+    git(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/main'])
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('keeps detached worktrees that are unmerged, dirty, locked, or in the middle of a git operation', async () => {
+  const cases = [
+    ['unmerged', 'detached-head', async (repo, detached) => { git(detached, ['checkout', '-q', '--detach', 'feature']) }],
+    ['dirty', 'dirty', async (repo, detached) => { await writeFile(path.join(detached, 'untracked.txt'), 'keep\n') }],
+    ['locked', 'locked', async (repo, detached) => { git(repo, ['worktree', 'lock', '--reason', 'keep', detached]) }],
+    ['bisect', 'git-operation-in-progress', async (repo, detached) => { git(detached, ['bisect', 'start']) }],
+  ]
+  for (const [label, reason, arrange] of cases) {
+    const fixtureRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), `clean-detached-${label}-`)))
+    try {
+      const { repo } = await makeRemoteCandidateRepo(fixtureRoot)
+      const detached = path.join(repo, '.worktree', 'detached')
+      git(repo, ['worktree', 'add', '-q', '--detach', detached, 'main'])
+      await writeFile(path.join(repo, '.git', 'info', 'exclude'), '.worktree/\n')
+      await arrange(repo, detached)
+      const { options } = await installDockerWithoutContainers(fixtureRoot)
+
+      const result = run(entrypoint, ['--apply', '--json'], options)
+      assert.equal(result.status, 0, `${label}: ${result.stderr || result.stdout}`)
+      const summary = JSON.parse(result.stdout)
+      const kept = summary.results.find((item) => item.path === detached)
+      assert.equal(kept?.action, 'skip', `${label}: ${result.stdout}`)
+      assert.equal(kept?.reason, reason, label)
+      assert.equal(summary.deleted, 0, label)
+      assert.equal(existsSync(detached), true, label)
+    } finally {
+      await rm(fixtureRoot, { recursive: true, force: true })
+    }
+  }
+})
+
+test('keeps an ancestor detached worktree in no-open-PR mode', async () => {
+  const fixtureRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'clean-detached-no-open-pr-')))
+  try {
+    const { repo } = await makeRemoteCandidateRepo(fixtureRoot)
+    const detached = path.join(repo, '.worktree', 'detached')
+    git(repo, ['worktree', 'add', '-q', '--detach', detached, 'main'])
+    const { options } = await installDockerWithoutContainers(fixtureRoot)
+    const result = run(entrypoint, ['--repo', repo, '--root', fixtureRoot, '--prune-no-open-pr-worktrees', '--json'], options)
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    const kept = JSON.parse(result.stdout).results.find((item) => item.path === detached)
+    assert.equal(kept?.action, 'skip')
+    assert.equal(kept?.reason, 'detached-head')
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('restores a detached worktree whose state changes after quarantine', async () => {
+  const cases = [
+    ['commit', '"$REAL_GIT" -C "$8" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m late', 'worktree-head-or-branch-changed-after-quarantine'],
+    ['attach', '"$REAL_GIT" -C "$8" switch -q -c late', 'worktree-head-or-branch-changed-after-quarantine'],
+    ['bisect', '"$REAL_GIT" -C "$8" bisect start >/dev/null', 'worktree-identity-changed-before-remove'],
+  ]
+  for (const [label, mutation, reason] of cases) {
+    const fixtureRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), `clean-detached-race-${label}-`)))
+    try {
+      const { repo } = await makeRemoteCandidateRepo(fixtureRoot)
+      const detached = path.join(repo, '.worktree', 'detached')
+      git(repo, ['worktree', 'add', '-q', '--detach', detached, 'main'])
+      await writeFile(path.join(repo, '.git', 'info', 'exclude'), '.worktree/\n')
+      const { fakeBin, options } = await installDockerWithoutContainers(fixtureRoot)
+      const fakeGit = path.join(fakeBin, 'git')
+      await writeFile(fakeGit, `#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+if [ "$3" = "worktree" ] && [ "$4" = "move" ] && [ "$7" = "$CANDIDATE" ]; then
+  ${mutation} || exit 98
+fi
+`)
+      await chmod(fakeGit, 0o755)
+      options.env.REAL_GIT = run('which', ['git']).stdout.trim()
+      options.env.CANDIDATE = detached
+
+      const result = run(entrypoint, ['--apply', '--json'], options)
+      assert.equal(result.status, 1, `${label}: ${result.stderr || result.stdout}`)
+      const summary = JSON.parse(result.stdout)
+      const kept = summary.results.find((item) => item.path === detached)
+      assert.equal(kept?.action, 'error', `${label}: ${result.stdout}`)
+      assert.equal(kept?.reason, reason, `${label}: ${result.stdout}`)
+      assert.equal(summary.deleted, 0, label)
+      const remaining = git(repo, ['worktree', 'list', '--porcelain']).stdout
+      assert.match(remaining, /\.worktree\/detached$/m, label)
+      assert.equal(existsSync(detached), true, `${label}: ${result.stdout}`)
+    } finally {
+      await rm(fixtureRoot, { recursive: true, force: true })
+    }
   }
 })
 
